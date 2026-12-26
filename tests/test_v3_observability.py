@@ -112,6 +112,13 @@ def test_runs_status_heartbeat_roundtrip_isolated_from_runs_sync(tmp_path: Path)
     assert r_res["status"]["state"] == "training"
     assert out_p.exists()
 
+    # Second orphan force-push (non-fast-forward) must pull cleanly via + refspec!
+    hb2 = {"state": "evaluating", "label": "Evaluating", "detail": "51-env", "updated_ts": time.time() + 10.0}
+    assert push_status_heartbeat(hb2, repo_root=repo)["ok"] is True
+    r_res2 = pull_status_heartbeat(repo_root=repo, status_path=out_p)
+    assert r_res2["ok"] is True
+    assert r_res2["status"]["state"] == "evaluating"
+
     # runs-sync branch must remain completely untouched
     sync_sha_after = get_remote_branch_sha("runs-sync", repo_root=repo)
     assert sync_sha_after == sync_sha_before

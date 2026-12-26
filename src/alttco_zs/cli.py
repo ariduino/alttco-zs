@@ -202,6 +202,7 @@ def bench(
             sp_buf_dtype=sp_buf_dtype,
             checkpoints_dir=str(td_path / "ckpt"),
             metrics_path=str(td_path / "metrics.jsonl"),
+            status_path=str(td_path / "status.json"),
         )
         summary = train_ppo(cfg)
 

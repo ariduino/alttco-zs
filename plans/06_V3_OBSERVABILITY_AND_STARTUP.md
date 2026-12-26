@@ -94,5 +94,6 @@ Give instant visibility into **what process is running right now** (idle vs. gen
 - [x] Implement `3.4` / **V3-6** (strict `GH_TOKEN` newline/whitespace rejection + regex redaction in `github_sync.py`).
 - [x] Fix **V3-7**: timestamp tile timer tensors + zero-sync `env_batch.py` (`torch.where` + `scatter_reduce_`) + phase timing logs (`t_rollout_s`, `t_replace_s`, `t_ppo_s`).
 - [x] Fix **V3-8**: High-RAM L4 sizing (`B=4096, MAX_FRAMES_MB=16384`, A100 `8192/32768`, T4 `2048/8192`) + `4`-worker `spawn` `ProcessPoolExecutor` procgen pool (`buffer_per_tier` up to `1024`).
+- [x] Fix **V3-9** (orphan force-push fetch bug!): Added leading `+` force-refspec to `pull_runs_sync()` & `pull_status_heartbeat()` so Mac dashboard never rejects orphan force-pushed `runs-sync` / `runs-status` updates (`non-fast-forward` root cause of stale dashboard!), and isolated `alttco-zs bench` `status_path` to temp dir.
 - [ ] Add `tests/test_v3_observability.py` and verify full pytest suite passes.
 - [ ] Push v3 to `origin/main` (auto-picked up by the zero-maintenance 2-cell `alttco_train.ipynb` Drive launcher!).

@@ -98,7 +98,7 @@ def pull_runs_sync(
     if not has_git_remote(repo_root, remote):
         return {"ok": False, "error": f"No git remote '{remote}' configured yet in {repo_root}"}
 
-    fetch = _run_git(["fetch", remote, f"{SYNC_BRANCH}:refs/remotes/{remote}/{SYNC_BRANCH}"], cwd=repo_root, check=False)
+    fetch = _run_git(["fetch", remote, f"+{SYNC_BRANCH}:refs/remotes/{remote}/{SYNC_BRANCH}"], cwd=repo_root, check=False)
     if fetch.returncode != 0:
         return {"ok": False, "error": f"Could not fetch {remote}/{SYNC_BRANCH}: {_redact_secrets(fetch.stderr.strip())}"}
 
@@ -131,7 +131,7 @@ def pull_status_heartbeat(
     if not has_git_remote(repo_root, remote):
         return {"ok": False, "error": f"No git remote '{remote}' configured"}
     fetch = _run_git(
-        ["fetch", remote, f"{STATUS_BRANCH}:refs/remotes/{remote}/{STATUS_BRANCH}"],
+        ["fetch", remote, f"+{STATUS_BRANCH}:refs/remotes/{remote}/{STATUS_BRANCH}"],
         cwd=repo_root,
         check=False,
     )
