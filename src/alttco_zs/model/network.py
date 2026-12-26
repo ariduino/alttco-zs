@@ -109,6 +109,9 @@ class IMPALAGRUActorCritic(nn.Module):
         return torch.zeros(1, batch_size, self.gru_hidden, dtype=torch.float32, device=device)
 
     def encode_obs(self, spatial: torch.Tensor, prop: torch.Tensor) -> torch.Tensor:
+        conv_dtype = self.cnn[0].conv.weight.dtype
+        if not torch.is_autocast_enabled() and spatial.dtype != conv_dtype:
+            spatial = spatial.to(conv_dtype)
         z_sp = self.cnn(spatial).reshape(spatial.shape[0], -1)
         z_sp = self.cnn_proj(z_sp)
         z_pr = self.prop_mlp(prop)
@@ -178,15 +181,39 @@ class IMPALAGRUActorCritic(nn.Module):
             prop_seq.reshape(t_len * b_sz, self.prop_dim),
         ).reshape(t_len, b_sz, self.gru_hidden)
 
-        # Unroll GRU across T, cleanly zeroing hidden state whenever an episode resets
-        outs: list[torch.Tensor] = []
-        h = h0
-        for t in range(t_len):
-            keep = (1.0 - dones_prev_seq[t]).reshape(1, b_sz, 1)
-            h = h * keep
-            out_t, h = self.gru(feats[t : t + 1], h)
-            outs.append(out_t)
-        seq_out = torch.cat(outs, dim=0)  # (T, B, H)
+        # Unroll GRU: fast fused cuDNN call for environments without mid-sequence resets
+        h0_eff = h0 * (1.0 - dones_prev_seq[0]).reshape(1, b_sz, 1)
+        if t_len == 1 or not bool((dones_prev_seq[1:] > 0.5).any().item()):
+            seq_out, _ = self.gru(feats, h0_eff.contiguous())
+        else:
+            has_mid_reset = (dones_prev_seq[1:] > 0.5).any(dim=0)
+            clean_idx = torch.nonzero(~has_mid_reset, as_tuple=False).reshape(-1)
+            reset_idx = torch.nonzero(has_mid_reset, as_tuple=False).reshape(-1)
+
+            clean_out: torch.Tensor | None = None
+            if clean_idx.numel() > 0:
+                clean_out, _ = self.gru(feats[:, clean_idx], h0_eff[:, clean_idx].contiguous())
+
+            reset_out: torch.Tensor | None = None
+            if reset_idx.numel() > 0:
+                r_sz = int(reset_idx.numel())
+                r_feats = feats[:, reset_idx]
+                r_dones = dones_prev_seq[:, reset_idx]
+                h_r = h0[:, reset_idx].contiguous()
+                outs_r: list[torch.Tensor] = []
+                for t in range(t_len):
+                    keep_r = (1.0 - r_dones[t]).reshape(1, r_sz, 1)
+                    h_r = h_r * keep_r
+                    out_t, h_r = self.gru(r_feats[t : t + 1], h_r)
+                    outs_r.append(out_t)
+                reset_out = torch.cat(outs_r, dim=0)
+
+            out_dtype = clean_out.dtype if clean_out is not None else reset_out.dtype  # type: ignore[union-attr]
+            seq_out = torch.empty((t_len, b_sz, self.gru_hidden), dtype=out_dtype, device=feats.device)
+            if clean_out is not None:
+                seq_out[:, clean_idx] = clean_out
+            if reset_out is not None:
+                seq_out[:, reset_idx] = reset_out
 
         logits = self.actor(seq_out)
         values = self.critic(seq_out).squeeze(-1)

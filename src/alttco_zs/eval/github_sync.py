@@ -74,6 +74,42 @@ def pull_runs_sync(
     return {"ok": True, "pulled": pulled, "sync_meta": sync_meta}
 
 
+def verify_push_access(
+    repo_root: Path = PROJECT_ROOT,
+    remote: str = "origin",
+    token_env: str = "GH_TOKEN",
+) -> dict[str, Any]:
+    """Non-destructive dry-run write check for runs-sync (catches missing Contents: Write in ~2s)."""
+    if not has_git_remote(repo_root, remote):
+        return {"ok": False, "error": f"No git remote '{remote}' configured"}
+
+    remote_url = _run_git(["remote", "get-url", remote], cwd=repo_root).stdout.strip()
+    token = os.environ.get(token_env, "").strip()
+    if remote_url.startswith("https://") and not token:
+        return {"ok": False, "error": f"{token_env} is not set"}
+
+    push_url = remote_url
+    if token and remote_url.startswith("https://"):
+        push_url = remote_url.replace("https://", f"https://x-access-token:{token}@", 1)
+
+    with tempfile.TemporaryDirectory(prefix="alttco_zs_preflight_") as td:
+        stage = Path(td)
+        _run_git(["init", "-b", SYNC_BRANCH], cwd=stage)
+        _run_git(["config", "user.name", "alttco-zs-bot"], cwd=stage)
+        _run_git(["config", "user.email", "noreply@alttco-zs.local"], cwd=stage)
+        _run_git(["commit", "--allow-empty", "-m", "preflight write check"], cwd=stage)
+        res = _run_git(
+            ["push", "--dry-run", "--force", push_url, f"{SYNC_BRANCH}:{SYNC_BRANCH}"],
+            cwd=stage,
+            check=False,
+        )
+        if res.returncode != 0:
+            err = res.stderr.replace(token, "***") if token else res.stderr
+            return {"ok": False, "error": f"Write preflight failed: {err.strip()}"}
+
+    return {"ok": True, "remote": remote, "branch": SYNC_BRANCH}
+
+
 def push_runs_sync(
     checkpoints_dir: Path = CHECKPOINTS_DIR,
     metrics_path: Path = METRICS_PATH,

@@ -71,3 +71,41 @@ def test_real_godot_closed_loop_eval_smoke(tmp_path: Path):
     assert rep["frames"] >= 170
     assert 0.0 <= rep["progress_pct"] <= 100.0
     assert len(rep["actions"]) >= 80
+
+
+def test_mobile_monitor_and_lan_readonly_guard():
+    # Loopback client retains full Control Center access & gets LAN monitor URL
+    local_client = TestClient(app)
+    r_mon = local_client.get("/monitor")
+    assert r_mon.status_code == 200
+    assert "READ-ONLY PHONE" in r_mon.text
+    assert "/api/sync/pull" not in r_mon.text
+    assert "/api/eval/godot" not in r_mon.text
+    assert "/api/watcher/toggle" not in r_mon.text
+    assert "/api/infinite/reset" not in r_mon.text
+
+    r_st = local_client.get("/api/status")
+    assert r_st.status_code == 200
+    st = r_st.json()
+    assert "lan_ip" in st
+    assert "lan_monitor_url" in st
+    assert st["dashboard_port"] == 8001
+
+    # Simulated phone / non-loopback LAN client is strictly read-only
+    lan_client = TestClient(app, client=("192.168.1.50", 54321))
+    r_root = lan_client.get("/")
+    assert r_root.status_code == 200
+    assert "READ-ONLY PHONE" in r_root.text
+    assert lan_client.get("/monitor").status_code == 200
+    assert lan_client.get("/api/status").status_code == 200
+    assert lan_client.get("/api/metrics").status_code == 200
+
+    for ep in (
+        "/api/sync/pull",
+        "/api/eval/godot",
+        "/api/watcher/toggle?enabled=true",
+        "/api/infinite/reset",
+        "/api/infinite/step",
+    ):
+        r_blk = lan_client.post(ep)
+        assert r_blk.status_code == 403, f"Expected 403 for LAN POST {ep}, got {r_blk.status_code}"

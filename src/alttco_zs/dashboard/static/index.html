@@ -71,6 +71,7 @@
     <span class="badge">30 Hz</span>
     <span class="badge">Port 8001</span>
     <span class="badge">No Global Coords / No BFS</span>
+    <a id="phoneMonitorLink" class="badge" href="/monitor" target="_blank" rel="noopener" style="text-decoration:none;">Phone Monitor</a>
   </div>
   <nav>
     <button class="active" onclick="showTab('overview', this)">Overview</button>
@@ -265,6 +266,16 @@ async function refreshOverview() {
   document.getElementById('vCkpts').textContent = (st.checkpoints||[]).length;
   document.getElementById('vRemote').textContent = st.has_git_remote ? 'GitHub remote ready' : 'Local mode (no remote yet)';
   document.getElementById('autoWatchChk').checked = !!(st.eval_state && st.eval_state.auto_watch_enabled);
+  const monLink = document.getElementById('phoneMonitorLink');
+  if (monLink) {
+    if (st.lan_monitor_url) {
+      monLink.href = st.lan_monitor_url;
+      monLink.textContent = `Phone: ${st.lan_monitor_url.replace('http://', '')}`;
+    } else {
+      monLink.href = '/monitor';
+      monLink.textContent = 'Phone Monitor (/monitor)';
+    }
+  }
 
   if (st.best_sim_official) {
     const b = st.best_sim_official;

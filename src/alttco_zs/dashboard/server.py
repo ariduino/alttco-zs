@@ -4,18 +4,21 @@ from __future__ import annotations
 
 import asyncio
 import json
+import socket
 import threading
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import torch
-from fastapi import FastAPI, Query, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 from ..config import (
     CHECKPOINTS_DIR,
+    DASHBOARD_PORT,
     EVALS_HISTORY_PATH,
     METRICS_PATH,
     OFFICIAL_LEVEL_PATH,
@@ -43,8 +46,51 @@ from ..sim.domain_rand import DomainRandConfig
 from ..sim.env_batch import ALTTCOBatchEnv
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+_LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost", "testclient"}
 
-app = FastAPI(title="ALTTCO Zero-Shot Dashboard", version="0.1.0")
+
+def _detect_lan_ip() -> str | None:
+    """Return local Wi-Fi/LAN IPv4 address without sending network traffic."""
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect(("10.255.255.255", 1))
+            ip = s.getsockname()[0]
+            if ip and not ip.startswith("127."):
+                return str(ip)
+        finally:
+            s.close()
+    except Exception:
+        pass
+    return None
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    if has_git_remote():
+        _ensure_watcher_started()
+    yield
+
+
+app = FastAPI(title="ALTTCO Zero-Shot Dashboard", version="0.2.0", lifespan=_lifespan)
+
+
+@app.middleware("http")
+async def lan_readonly_guard(request: Request, call_next: Any) -> Any:
+    """Allow full Control Center on localhost; enforce strict read-only monitor on LAN/phone."""
+    client_host = request.client.host if request.client else ""
+    is_local = client_host in _LOOPBACK_HOSTS
+    if not is_local:
+        if request.method not in ("GET", "HEAD", "OPTIONS"):
+            return JSONResponse(
+                status_code=403,
+                content={"detail": "Read-only LAN monitor: controls are only available from localhost"},
+            )
+        if request.url.path == "/":
+            mon_path = STATIC_DIR / "monitor.html"
+            return HTMLResponse(content=mon_path.read_text(encoding="utf-8"))
+    return await call_next(request)
+
 
 # Shared runtime state for background eval & PB-triggered auto-watcher
 _STATE_LOCK = threading.Lock()
@@ -53,6 +99,7 @@ _EVAL_STATE: dict[str, Any] = {
     "last_godot_eval": None,
     "last_sync": None,
     "last_seen_best_sim_score": -1.0,
+    "auto_sync_enabled": has_git_remote(),
     "auto_watch_enabled": False,
 }
 _WATCHER_THREAD: threading.Thread | None = None
@@ -86,7 +133,7 @@ def _auto_watcher_loop() -> None:
     while True:
         time.sleep(_WATCH_INTERVAL_S)
         with _STATE_LOCK:
-            enabled = bool(_EVAL_STATE["auto_watch_enabled"])
+            enabled = bool(_EVAL_STATE["auto_sync_enabled"] or _EVAL_STATE["auto_watch_enabled"])
         if enabled and has_git_remote():
             try:
                 _sync_and_check_pb()
@@ -351,6 +398,12 @@ def index() -> HTMLResponse:
     return HTMLResponse(html_path.read_text(encoding="utf-8"))
 
 
+@app.get("/monitor", response_class=HTMLResponse)
+def monitor_index() -> HTMLResponse:
+    html_path = STATIC_DIR / "monitor.html"
+    return HTMLResponse(html_path.read_text(encoding="utf-8"))
+
+
 @app.get("/api/status")
 def api_status() -> JSONResponse:
     ensure_dirs()
@@ -373,10 +426,14 @@ def api_status() -> JSONResponse:
     with _STATE_LOCK:
         es = dict(_EVAL_STATE)
 
+    lan_ip = _detect_lan_ip()
     return JSONResponse(
         {
             "ok": True,
             "decision_hz": 30,
+            "dashboard_port": DASHBOARD_PORT,
+            "lan_ip": lan_ip,
+            "lan_monitor_url": f"http://{lan_ip}:{DASHBOARD_PORT}/monitor" if lan_ip else None,
             "official_level_exported": OFFICIAL_LEVEL_PATH.exists(),
             "has_git_remote": has_git_remote(),
             "checkpoints": ckpts,
@@ -458,7 +515,11 @@ def api_infinite_step() -> JSONResponse:
 
 @app.websocket("/ws/infinite")
 async def ws_infinite(ws: WebSocket) -> None:
-    """Each WebSocket client gets its own isolated InfiniteDemoSession."""
+    """Each WebSocket client gets its own isolated InfiniteDemoSession (localhost only)."""
+    client_host = ws.client.host if ws.client else ""
+    if client_host not in _LOOPBACK_HOSTS:
+        await ws.close(code=1008)
+        return
     await ws.accept()
     sess = InfiniteDemoSession()
     await ws.send_json(sess.snapshot(include_grid=True))

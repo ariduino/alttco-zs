@@ -1,0 +1,368 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="theme-color" content="#0b0f19" />
+<title>ALTTCO Zero-Shot — Phone Monitor</title>
+<style>
+  :root {
+    --bg: #0b0f19;
+    --panel: #131a2a;
+    --border: #25304a;
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --green: #22c55e;
+    --gold: #facc15;
+    --orange: #f97316;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: env(safe-area-inset-top) 12px env(safe-area-inset-bottom) 12px;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+  }
+  header {
+    padding: 14px 2px 10px;
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 12px;
+  }
+  .title-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .title { font-size: 17px; font-weight: 700; }
+  .badge {
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    padding: 3px 8px;
+    border-radius: 999px;
+    background: #0ea5e922;
+    color: var(--accent);
+    border: 1px solid #0ea5e955;
+    white-space: nowrap;
+  }
+  .fresh-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-top: 8px;
+    font-size: 12px;
+    color: var(--muted);
+    gap: 8px;
+  }
+  .dot {
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--green);
+    margin-right: 6px;
+  }
+  .dot.stale { background: var(--gold); }
+  .dot.offline { background: #64748b; }
+  button.refresh-btn {
+    background: #1a2438;
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 5px 10px;
+    font-size: 12px;
+    font-weight: 600;
+  }
+  .grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+    margin-bottom: 12px;
+  }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 12px;
+  }
+  .label {
+    font-size: 10px;
+    color: var(--muted);
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+  }
+  .value {
+    font-size: 20px;
+    font-weight: 700;
+    margin-top: 4px;
+    line-height: 1.15;
+  }
+  .sub {
+    font-size: 11px;
+    color: var(--muted);
+    margin-top: 4px;
+  }
+  .chart-card { margin-bottom: 12px; }
+  canvas.chart {
+    width: 100%;
+    height: 170px;
+    display: block;
+    background: #0e1422;
+    border-radius: 8px;
+    margin-top: 6px;
+  }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 6px; }
+  th, td { text-align: left; padding: 6px 4px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 600; }
+  footer {
+    text-align: center;
+    font-size: 11px;
+    color: #64748b;
+    padding: 10px 0 18px;
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="title-row">
+    <div class="title">ALTTCO Zero-Shot</div>
+    <span class="badge">READ-ONLY PHONE</span>
+  </div>
+  <div class="fresh-row">
+    <div><span id="statusDot" class="dot offline"></span><span id="freshTxt">Loading...</span></div>
+    <button class="refresh-btn" type="button" onclick="manualRefresh()">Refresh (<span id="cdTxt">60</span>s)</button>
+  </div>
+</header>
+
+<section class="grid">
+  <div class="card">
+    <div class="label">Physics FPS</div>
+    <div class="value" id="mFps">—</div>
+    <div class="sub" id="mMfCu">Est. — M frames/CU</div>
+  </div>
+  <div class="card">
+    <div class="label">Total Physics Frames</div>
+    <div class="value" id="mFrames">0</div>
+    <div class="sub" id="mUpdate">Update —</div>
+  </div>
+  <div class="card">
+    <div class="label">Frontier Tier</div>
+    <div class="value" id="mTier">T1</div>
+    <div class="sub" id="mRamp">Speed ramp: 0%</div>
+  </div>
+  <div class="card">
+    <div class="label">Val Win Rate (50)</div>
+    <div class="value" id="mValWr">—</div>
+    <div class="sub" id="mValProg">Mean prog: —</div>
+  </div>
+  <div class="card">
+    <div class="label">Sim Official PB</div>
+    <div class="value" id="mSimPb">—</div>
+    <div class="sub" id="mSimSub">Held-out level.tscn</div>
+  </div>
+  <div class="card">
+    <div class="label">Real-Godot PB</div>
+    <div class="value" id="mGodotPb">—</div>
+    <div class="sub" id="mGodotSub">Authentic Frame-0</div>
+  </div>
+  <div class="card">
+    <div class="label">Policy Entropy</div>
+    <div class="value" id="mEnt">—</div>
+    <div class="sub" id="mDevice">Device: —</div>
+  </div>
+  <div class="card">
+    <div class="label">Value Loss</div>
+    <div class="value" id="mVf">—</div>
+    <div class="sub" id="mSync">Sync: local</div>
+  </div>
+</section>
+
+<div class="card chart-card">
+  <div class="label">Official Progress % (Sim blue · Real Godot green)</div>
+  <canvas id="cOff" class="chart" width="420" height="170"></canvas>
+</div>
+
+<div class="card chart-card">
+  <div class="label">Val Suite Win Rate (T1 blue · T2 green · T3 gold · T4 orange)</div>
+  <canvas id="cWr" class="chart" width="420" height="170"></canvas>
+</div>
+
+<div class="card chart-card">
+  <div class="label">Throughput — Physics FPS</div>
+  <canvas id="cFps" class="chart" width="420" height="170"></canvas>
+</div>
+
+<div class="card">
+  <div class="label">Archetype Win Rates</div>
+  <table>
+    <thead><tr><th>Archetype</th><th>Win Rate</th></tr></thead>
+    <tbody id="archBody"><tr><td colspan="2" style="color:var(--muted)">No eval rows yet</td></tr></tbody>
+  </table>
+</div>
+
+<footer>Read-only Wi-Fi monitor · Auto-refreshes every 60s · Controls disabled off localhost</footer>
+
+<script>
+const REFRESH_SECONDS = 60;
+let countdown = REFRESH_SECONDS;
+
+function fmtAge(tsSec) {
+  if (!tsSec) return 'no data yet';
+  const diff = Math.max(0, Math.floor(Date.now() / 1000 - tsSec));
+  if (diff < 60) return `${diff}s ago`;
+  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+  return `${(diff / 3600).toFixed(1)}h ago`;
+}
+
+function drawChart(id, series, yMax, suffix) {
+  const c = document.getElementById(id);
+  const ctx = c.getContext('2d');
+  const W = c.width, H = c.height, pad = 34;
+  ctx.clearRect(0, 0, W, H);
+  ctx.fillStyle = '#0e1422';
+  ctx.fillRect(0, 0, W, H);
+  ctx.strokeStyle = '#222d44';
+  ctx.lineWidth = 1;
+  for (let i = 0; i <= 4; i++) {
+    const y = pad + (H - 2 * pad) * (i / 4);
+    ctx.beginPath(); ctx.moveTo(pad, y); ctx.lineTo(W - 8, y); ctx.stroke();
+    ctx.fillStyle = '#64748b'; ctx.font = '10px sans-serif';
+    const lbl = yMax >= 1000 ? `${Math.round((yMax * (1 - i / 4)) / 1000)}k` : `${Math.round(yMax * (1 - i / 4))}${suffix}`;
+    ctx.fillText(lbl, 4, y + 3);
+  }
+  const hasAny = series.some(s => s.pts.length > 0);
+  if (!hasAny) {
+    ctx.fillStyle = '#64748b'; ctx.font = '12px sans-serif';
+    ctx.fillText('Waiting for points...', W / 2 - 50, H / 2);
+    return;
+  }
+  let minX = Infinity, maxX = -Infinity;
+  series.forEach(s => s.pts.forEach(p => { if (p[0] < minX) minX = p[0]; if (p[0] > maxX) maxX = p[0]; }));
+  const spanX = Math.max(1, maxX - minX);
+  series.forEach(s => {
+    if (!s.pts.length) return;
+    ctx.strokeStyle = s.color;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    s.pts.forEach((p, idx) => {
+      const x = pad + (W - pad - 10) * ((p[0] - minX) / spanX);
+      const y = H - pad - (H - 2 * pad) * Math.min(1, Math.max(0, p[1] / Math.max(1e-6, yMax)));
+      if (idx === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+  });
+}
+
+async function refreshData() {
+  try {
+    const [stRes, mRes, eRes] = await Promise.all([
+      fetch('/api/status', {cache: 'no-store'}),
+      fetch('/api/metrics?limit=500', {cache: 'no-store'}),
+      fetch('/api/evals?limit=100', {cache: 'no-store'})
+    ]);
+    const st = await stRes.json();
+    const met = (await mRes.json()).rows || [];
+    const evs = (await eRes.json()).rows || [];
+    const lat = st.latest_metric;
+
+    const dot = document.getElementById('statusDot');
+    if (lat && lat.ts) {
+      const age = Date.now() / 1000 - lat.ts;
+      dot.className = age < 900 ? 'dot' : 'dot stale';
+      document.getElementById('freshTxt').textContent = `Updated ${fmtAge(lat.ts)} · upd ${lat.update}`;
+    } else {
+      dot.className = 'dot offline';
+      document.getElementById('freshTxt').textContent = 'No training metrics yet';
+    }
+
+    const fps = lat ? Number(lat.physics_fps || 0) : 0;
+    document.getElementById('mFps').textContent = fps > 0 ? Math.round(fps).toLocaleString() : '—';
+    const estMfCu = fps > 0 ? ((fps * 3600) / 4.4 / 1e6).toFixed(1) : '—';
+    document.getElementById('mMfCu').textContent = `Est. ${estMfCu} M/CU (L4 Std)`;
+    document.getElementById('mFrames').textContent = lat ? Number(lat.total_physics_frames || 0).toLocaleString() : '0';
+    document.getElementById('mUpdate').textContent = lat ? `Update ${lat.update}` : 'Update —';
+    document.getElementById('mTier').textContent = lat ? `T${lat.frontier_tier}` : 'T1';
+    document.getElementById('mRamp').textContent = lat ? `Speed ramp: ${Math.round((lat.speed_ramp || 0) * 100)}%` : 'Speed ramp: 0%';
+    document.getElementById('mEnt').textContent = lat && lat.entropy !== undefined ? Number(lat.entropy).toFixed(3) : '—';
+    document.getElementById('mDevice').textContent = lat ? `Device: ${lat.device}` : 'Device: —';
+    document.getElementById('mVf').textContent = lat && lat.vf_loss !== undefined ? Number(lat.vf_loss).toFixed(3) : '—';
+    const lastSync = st.eval_state && st.eval_state.last_sync;
+    document.getElementById('mSync').textContent = lastSync && lastSync.ts ? `Sync ${fmtAge(lastSync.ts)}` : (st.has_git_remote ? 'Sync ready' : 'Local only');
+
+    if (st.best_sim_official) {
+      const b = st.best_sim_official;
+      document.getElementById('mSimPb').textContent = b.sim_official_completed ? `${b.sim_official_time_s}s` : `${b.sim_official_progress_pct}%`;
+      document.getElementById('mSimSub').textContent = b.sim_official_completed ? 'CLEARED (in-sim)' : `Update ${b.update}`;
+    }
+    if (st.best_godot_official) {
+      const g = st.best_godot_official;
+      document.getElementById('mGodotPb').textContent = g.completed ? `${g.time_s}s` : `${g.progress_pct}%`;
+      document.getElementById('mGodotSub').textContent = g.completed ? 'VERIFIED CLEAR' : String(g.checkpoint || 'verified');
+    }
+
+    const evalRows = met.filter(r => r.val_overall_win_rate !== undefined);
+    if (evalRows.length) {
+      const lastE = evalRows[evalRows.length - 1];
+      document.getElementById('mValWr').textContent = `${(lastE.val_overall_win_rate * 100).toFixed(1)}%`;
+      document.getElementById('mValProg').textContent = `Mean prog: ${lastE.val_overall_mean_prog_pct}%`;
+      const ab = document.getElementById('archBody');
+      ab.textContent = '';
+      const arches = lastE.archetype_win_rates || {};
+      const keys = Object.keys(arches).sort();
+      if (!keys.length) {
+        const tr = document.createElement('tr'), td = document.createElement('td');
+        td.colSpan = 2; td.textContent = '—'; tr.appendChild(td); ab.appendChild(tr);
+      } else {
+        for (const k of keys) {
+          const tr = document.createElement('tr');
+          const td1 = document.createElement('td'); td1.textContent = k;
+          const td2 = document.createElement('td'); td2.textContent = `${(arches[k] * 100).toFixed(1)}%`;
+          tr.append(td1, td2); ab.appendChild(tr);
+        }
+      }
+    }
+
+    drawChart('cOff', [
+      {color: '#38bdf8', pts: evalRows.map(r => [r.update, Number(r.sim_official_progress_pct || 0)])},
+      {color: '#22c55e', pts: evs.map(e => [Number(e.update || 0), Number(e.progress_pct || 0)])}
+    ], 100, '%');
+
+    drawChart('cWr', [
+      {color: '#38bdf8', pts: evalRows.map(r => [r.update, (r.val_tier_win_rates && r.val_tier_win_rates['1'] || 0) * 100])},
+      {color: '#22c55e', pts: evalRows.map(r => [r.update, (r.val_tier_win_rates && r.val_tier_win_rates['2'] || 0) * 100])},
+      {color: '#facc15', pts: evalRows.map(r => [r.update, (r.val_tier_win_rates && r.val_tier_win_rates['3'] || 0) * 100])},
+      {color: '#f97316', pts: evalRows.map(r => [r.update, (r.val_tier_win_rates && r.val_tier_win_rates['4'] || 0) * 100])}
+    ], 100, '%');
+
+    const maxFps = Math.max(1000, ...met.map(r => Number(r.physics_fps || 0)));
+    drawChart('cFps', [
+      {color: '#38bdf8', pts: met.map(r => [r.update, Number(r.physics_fps || 0)])}
+    ], maxFps * 1.1, '');
+  } catch (err) {
+    document.getElementById('statusDot').className = 'dot offline';
+    document.getElementById('freshTxt').textContent = 'Connection error';
+  }
+}
+
+function manualRefresh() {
+  countdown = REFRESH_SECONDS;
+  document.getElementById('cdTxt').textContent = String(countdown);
+  refreshData();
+}
+
+refreshData();
+setInterval(() => {
+  countdown -= 1;
+  if (countdown <= 0) {
+    countdown = REFRESH_SECONDS;
+    refreshData();
+  }
+  document.getElementById('cdTxt').textContent = String(countdown);
+}, 1000);
+</script>
+</body>
+</html>

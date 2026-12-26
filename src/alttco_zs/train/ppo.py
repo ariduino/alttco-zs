@@ -4,21 +4,24 @@ from __future__ import annotations
 
 import json
 import math
+import queue
+import threading
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Sequence
 
 import torch
 import torch.nn as nn
 
 from ..config import CHECKPOINTS_DIR, METRICS_PATH, OFFICIAL_LEVEL_PATH, VAL_SUITE_PATH, ensure_dirs
-from ..eval.sim_eval import eval_official_sim, eval_val_suite
+from ..eval.sim_eval import eval_combined_sim
 from ..model.network import IMPALAGRUActorCritic, load_checkpoint, save_checkpoint
 from ..procgen.generator import ProceduralTowerGenerator
 from ..sim.constants import FRAME_SKIP, OBS_CHANNELS, OBS_WINDOW, PROP_DIM, TILE_SIZE
 from ..sim.domain_rand import DomainRandConfig
 from ..sim.env_batch import ALTTCOBatchEnv
+from ..sim.level_batch import LevelSpec
 from .curriculum import CurriculumController
 
 
@@ -42,9 +45,14 @@ class TrainConfig:
     max_grad_norm: float = 0.5
     eval_every: int = 10
     eval_official_max_seconds: float = 180.0
+    eval_stall_patience_s: float = 25.0
     save_every: int = 10
     sync_every: int = 0
+    sync_interval_minutes: float = 10.0
     refresh_on_done: bool = True
+    async_procgen: bool = True
+    compile_mode: str = ""
+    sp_buf_dtype: str = "auto"
     chunk_milestone_bonus: float = 1.0
     start_tier: int = 1
     seed: int = 42
@@ -56,7 +64,154 @@ class TrainConfig:
     checkpoints_dir: str = str(CHECKPOINTS_DIR)
     metrics_path: str = str(METRICS_PATH)
     max_episode_steps_mult: float = 1.0
+    stagger_initial_timeouts: bool = True
+    episode_timeout_jitter: float = 0.15
     max_duration_seconds: float = 0.0
+
+
+def _resolve_sp_buf_dtype(pref: str, amp_enabled: bool, amp_dtype: torch.dtype) -> torch.dtype:
+    key = (pref or "auto").strip().lower()
+    if key == "auto":
+        return amp_dtype if amp_enabled else torch.float32
+    if key in ("bfloat16", "bf16"):
+        return torch.bfloat16
+    if key in ("float16", "fp16", "half"):
+        return torch.float16
+    if key in ("float32", "fp32"):
+        return torch.float32
+    raise ValueError(f"Unsupported sp_buf_dtype: {pref!r}")
+
+
+def _build_chunk_ys_tensor(
+    specs: Sequence[LevelSpec],
+    device: torch.device,
+    min_cols: int = 16,
+) -> torch.Tensor:
+    """Build padded (B, cols) tensor of non-summit chunk top y coordinates (-1e9 for unused slots)."""
+    max_c = max(min_cols, *(max(0, len(s.chunk_ys) - 1) for s in specs)) if specs else min_cols
+    t = torch.full((len(specs), max_c), -1e9, dtype=torch.float32)
+    for i, s in enumerate(specs):
+        if len(s.chunk_ys) > 1:
+            ys = s.chunk_ys[:-1]
+            t[i, : len(ys)] = torch.tensor(ys, dtype=torch.float32)
+    return t.to(device)
+
+
+def _update_chunk_ys_rows(
+    chunk_ys_tensor: torch.Tensor,
+    done_ids: torch.Tensor,
+    new_specs: Sequence[LevelSpec],
+) -> torch.Tensor:
+    """Replace chunk_ys rows for reset envs via a single CPU->GPU transfer (padding if wider)."""
+    needed_cols = max((max(0, len(s.chunk_ys) - 1) for s in new_specs), default=0)
+    cur_cols = int(chunk_ys_tensor.shape[1])
+    if needed_cols > cur_cols:
+        pad = torch.full(
+            (chunk_ys_tensor.shape[0], needed_cols - cur_cols),
+            -1e9,
+            dtype=chunk_ys_tensor.dtype,
+            device=chunk_ys_tensor.device,
+        )
+        chunk_ys_tensor = torch.cat([chunk_ys_tensor, pad], dim=1)
+        cur_cols = needed_cols
+    patch = torch.full((len(new_specs), cur_cols), -1e9, dtype=torch.float32)
+    for i, s in enumerate(new_specs):
+        if len(s.chunk_ys) > 1:
+            ys = s.chunk_ys[:-1]
+            patch[i, : len(ys)] = torch.tensor(ys, dtype=torch.float32)
+    chunk_ys_tensor[done_ids] = patch.to(chunk_ys_tensor.device, dtype=chunk_ys_tensor.dtype)
+    return chunk_ys_tensor
+
+
+def compute_chunk_milestone_update(
+    y: torch.Tensor,
+    chunk_ys_tensor: torch.Tensor,
+    ep_max_chunk: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Vectorized GPU chunk milestone crossing count & updated high-water mark (zero CPU sync)."""
+    crossed = (y[:, None] < chunk_ys_tensor).sum(dim=1)
+    gain = torch.clamp_min(crossed - ep_max_chunk, 0)
+    new_max = torch.maximum(ep_max_chunk, crossed)
+    return gain, new_max
+
+
+class AsyncTowerProducer:
+    """Background daemon thread pre-generating verified procedural towers per tier."""
+
+    def __init__(
+        self,
+        seed: int,
+        frontier_tier: int = 1,
+        max_tier: int = 4,
+        buffer_per_tier: int = 64,
+        rng_state: dict | None = None,
+    ) -> None:
+        self.max_tier = int(max_tier)
+        self._frontier_tier = max(1, min(self.max_tier, int(frontier_tier)))
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._gen = ProceduralTowerGenerator(seed=seed)
+        if rng_state is not None:
+            try:
+                self._gen.rng.bit_generator.state = rng_state
+            except Exception:
+                pass
+        self._fallback_gen = ProceduralTowerGenerator(seed=seed + 7919)
+        self._queues: dict[int, queue.Queue[LevelSpec]] = {
+            t: queue.Queue(maxsize=max(8, int(buffer_per_tier))) for t in range(1, self.max_tier + 1)
+        }
+        self._thread = threading.Thread(target=self._run, name="alttco-zs-procgen", daemon=True)
+        self._thread.start()
+
+    def set_frontier_tier(self, tier: int) -> None:
+        with self._lock:
+            self._frontier_tier = max(1, min(self.max_tier, int(tier)))
+
+    def _next_tier_to_fill(self) -> int | None:
+        with self._lock:
+            ft = self._frontier_tier
+        # Prioritize current frontier tier first, then anti-forgetting earlier tiers
+        order = [ft] + list(range(1, ft))
+        for t in order:
+            if not self._queues[t].full():
+                return t
+        return None
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            tier = self._next_tier_to_fill()
+            if tier is None:
+                self._stop.wait(0.01)
+                continue
+            with self._lock:
+                spec = self._gen.generate_tower(tier=tier)
+            if self._stop.is_set():
+                return
+            try:
+                self._queues[tier].put(spec, timeout=0.05)
+            except queue.Full:
+                continue
+
+    def get(self, tier: int) -> LevelSpec:
+        t = max(1, min(self.max_tier, int(tier)))
+        try:
+            return self._queues[t].get_nowait()
+        except queue.Empty:
+            return self._fallback_gen.generate_tower(tier=t)
+
+    def get_batch(self, tiers: list[int]) -> list[LevelSpec]:
+        return [self.get(t) for t in tiers]
+
+    def rng_state(self) -> dict:
+        with self._lock:
+            return self._gen.rng.bit_generator.state
+
+    def is_alive(self) -> bool:
+        return self._thread.is_alive()
+
+    def close(self, timeout: float = 2.0) -> None:
+        self._stop.set()
+        self._thread.join(timeout=timeout)
 
 
 def resolve_device(pref: str = "auto") -> torch.device:
@@ -72,6 +227,38 @@ def resolve_device(pref: str = "auto") -> torch.device:
 def _max_steps_for_tier(tier: int, mult: float = 1.0) -> int:
     base = {1: 450, 2: 800, 3: 1300, 4: 2200}.get(tier, 900)
     return int(base * mult)
+
+
+def _sample_episode_max_steps(
+    tiers: Sequence[int],
+    mult: float,
+    jitter: float,
+    rng: torch.Generator,
+    device: torch.device,
+) -> torch.Tensor:
+    bases = torch.tensor([float(_max_steps_for_tier(int(t), mult)) for t in tiers], dtype=torch.float32)
+    if jitter > 0.0 and len(tiers) > 0:
+        scales = (1.0 - jitter) + (2.0 * jitter) * torch.rand(len(tiers), generator=rng)
+        bases = bases * scales
+    return torch.clamp_min(bases.round().long(), 30).to(device)
+
+
+def _initial_staggered_max_steps(
+    tiers: Sequence[int],
+    mult: float,
+    stagger: bool,
+    jitter: float,
+    rng: torch.Generator,
+    device: torch.device,
+) -> torch.Tensor:
+    if not stagger or len(tiers) <= 1:
+        return _sample_episode_max_steps(tiers, mult, jitter, rng, device)
+    bases = torch.tensor([float(_max_steps_for_tier(int(t), mult)) for t in tiers], dtype=torch.float32)
+    hi = 1.0 + max(0.0, float(jitter))
+    ramp = torch.linspace(0.50, hi, len(tiers))
+    perm = torch.randperm(len(tiers), generator=rng)
+    staggered = bases * ramp[perm]
+    return torch.clamp_min(staggered.round().long(), 30).to(device)
 
 
 def _append_metric(path: Path, row: dict) -> None:
@@ -160,11 +347,15 @@ def train_ppo(
     ep_steps = torch.zeros(B, dtype=torch.long, device=device)
     ep_return = torch.zeros(B, dtype=torch.float32, device=device)
     ep_max_chunk = torch.zeros(B, dtype=torch.long, device=device)
+    ep_rng = torch.Generator(device="cpu").manual_seed(cfg.seed + 31337)
     ep_tiers = torch.tensor([s.tier for s in env.levels.specs], dtype=torch.long, device=device)
-    ep_max_steps = torch.tensor(
-        [_max_steps_for_tier(int(t), cfg.max_episode_steps_mult) for t in ep_tiers.tolist()],
-        dtype=torch.long,
-        device=device,
+    ep_max_steps = _initial_staggered_max_steps(
+        ep_tiers.tolist(),
+        cfg.max_episode_steps_mult,
+        cfg.stagger_initial_timeouts,
+        cfg.episode_timeout_jitter,
+        ep_rng,
+        device,
     )
 
     sp, pr = env.build_obs()
@@ -173,11 +364,19 @@ def train_ppo(
 
     amp_enabled = bool(cfg.use_amp and device.type == "cuda")
     amp_dtype = torch.bfloat16 if (amp_enabled and torch.cuda.is_bf16_supported()) else torch.float16
+    buf_dtype = _resolve_sp_buf_dtype(cfg.sp_buf_dtype, amp_enabled, amp_dtype)
+
+    if cfg.compile_mode and device.type == "cuda" and hasattr(torch, "compile"):
+        try:
+            model.encode_obs = torch.compile(model.encode_obs, mode=cfg.compile_mode)  # type: ignore[method-assign]
+        except Exception as e:
+            print(f"[v2] torch.compile skipped ({e}); continuing eager", flush=True)
 
     last_summary: dict = {}
     t_start = time.perf_counter()
+    last_sync_t = t_start
 
-    sp_buf = torch.zeros((T, B, OBS_CHANNELS, OBS_WINDOW, OBS_WINDOW), dtype=torch.float32, device=device)
+    sp_buf = torch.zeros((T, B, OBS_CHANNELS, OBS_WINDOW, OBS_WINDOW), dtype=buf_dtype, device=device)
     pr_buf = torch.zeros((T, B, PROP_DIM), dtype=torch.float32, device=device)
     act_buf = torch.zeros((T, B), dtype=torch.long, device=device)
     lp_buf = torch.zeros((T, B), dtype=torch.float32, device=device)
@@ -185,6 +384,17 @@ def train_ppo(
     val_buf = torch.zeros((T, B), dtype=torch.float32, device=device)
     done_prev_buf = torch.zeros((T, B), dtype=torch.float32, device=device)
     done_buf = torch.zeros((T, B), dtype=torch.float32, device=device)
+
+    chunk_ys_tensor = _build_chunk_ys_tensor(env.levels.specs, device=device)
+    producer: AsyncTowerProducer | None = None
+    if cfg.async_procgen and cfg.refresh_on_done:
+        buf_per_tier = max(64, min(384, max(1, B // 2)))
+        producer = AsyncTowerProducer(
+            seed=cfg.seed + 5000 + start_update * 31,
+            frontier_tier=curriculum.frontier_tier,
+            buffer_per_tier=buf_per_tier,
+            rng_state=gen.rng.bit_generator.state,
+        )
 
     def _build_meta(extra: dict | None = None) -> dict:
         m = {
@@ -194,158 +404,188 @@ def train_ppo(
             "best_off_prog": best_off_prog,
             "best_off_time": best_off_time,
             "ent_anneal_updates": ent_anneal_updates,
-            "gen_rng_state": gen.rng.bit_generator.state,
+            "gen_rng_state": producer.rng_state() if producer is not None else gen.rng.bit_generator.state,
             "config": asdict(cfg),
         }
         if extra:
             m.update(extra)
         return m
 
-    for upd in range(start_update + 1, start_update + cfg.total_updates + 1):
-        t_upd = time.perf_counter()
-        # Persistent entropy annealing across --resume runs
-        frac = min(1.0, upd / float(max(1, ent_anneal_updates)))
-        ent_coef = cfg.ent_coef_start + frac * (cfg.ent_coef_end - cfg.ent_coef_start)
-        time_pen = curriculum.time_penalty_per_step()
+    try:
+        for upd in range(start_update + 1, start_update + cfg.total_updates + 1):
+            t_upd = time.perf_counter()
+            # Persistent entropy annealing across --resume runs
+            frac = min(1.0, upd / float(max(1, ent_anneal_updates)))
+            ent_coef = cfg.ent_coef_start + frac * (cfg.ent_coef_end - cfg.ent_coef_start)
+            time_pen = curriculum.time_penalty_per_step()
 
-        h0 = h.detach().clone()
-        model.eval()
-        completed_ep_returns: list[float] = []
-        completed_ep_wins: list[int] = []
-        chunk_milestones_hit = 0
+            h0 = h.detach().clone()
+            model.eval()
+            completed_ep_returns: list[float] = []
+            completed_ep_wins: list[int] = []
+            chunk_milestones_tensor = torch.zeros((), dtype=torch.long, device=device)
 
-        with torch.no_grad():
-            for t in range(T):
-                sp_buf[t] = sp
-                pr_buf[t] = pr
-                done_prev_buf[t] = done_prev.float()
+            with torch.no_grad():
+                for t in range(T):
+                    sp_buf[t] = sp.to(buf_dtype)
+                    pr_buf[t] = pr
+                    done_prev_buf[t] = done_prev.float()
 
-                if amp_enabled:
-                    with torch.autocast("cuda", dtype=amp_dtype):
-                        a, lp, v, h = model.act(sp, pr, h, done_prev=done_prev)
-                else:
-                    a, lp, v, h = model.act(sp, pr, h, done_prev=done_prev)
-
-                sp_next, pr_next, comp = env.step(a, frame_skip=FRAME_SKIP)
-                ep_steps += 1
-                total_env_steps += B
-
-                # High-water vertical progress reward (non-farmable)
-                delta_tiles = torch.clamp_min((best_y - env.y) / float(TILE_SIZE), 0.0)
-                best_y = torch.minimum(best_y, env.y)
-                rew = 0.25 * delta_tiles + time_pen
-
-                # Chunk milestone bonus (first time crossing each chunk boundary)
-                if cfg.chunk_milestone_bonus > 0.0:
-                    ys_list = env.y.detach().cpu().tolist()
-                    mc_list = ep_max_chunk.detach().cpu().tolist()
-                    for idx in range(B):
-                        cys = env.levels.specs[idx].chunk_ys
-                        if len(cys) > 1:
-                            crossed = _count_chunks_crossed(ys_list[idx], cys)
-                            if crossed > mc_list[idx]:
-                                rew[idx] += cfg.chunk_milestone_bonus * float(crossed - mc_list[idx])
-                                ep_max_chunk[idx] = crossed
-                                chunk_milestones_hit += crossed - mc_list[idx]
-
-                # Summit completion bonus (speed-scaled when speed_ramp > 0)
-                if comp.any():
-                    comp_ids = torch.nonzero(comp, as_tuple=False).reshape(-1)
-                    for idx in comp_ids.tolist():
-                        par = float(max(60, ep_max_steps[idx].item() * 0.45))
-                        rew[idx] += curriculum.summit_bonus(int(ep_steps[idx].item()), par)
-
-                timeout = ep_steps >= ep_max_steps
-                trunc = timeout & (~comp)
-                done = comp | timeout
-
-                # Proper timeout truncation bootstrapping: add gamma * V(s_final_before_reset)
-                if trunc.any():
-                    t_ids = torch.nonzero(trunc, as_tuple=False).reshape(-1)
                     if amp_enabled:
                         with torch.autocast("cuda", dtype=amp_dtype):
-                            _, _, v_boot, _ = model.act(sp_next[t_ids], pr_next[t_ids], h[:, t_ids])
+                            a, lp, v, h = model.act(sp, pr, h, done_prev=done_prev)
                     else:
-                        _, _, v_boot, _ = model.act(sp_next[t_ids], pr_next[t_ids], h[:, t_ids])
-                    rew[t_ids] += cfg.gamma * v_boot.float()
+                        a, lp, v, h = model.act(sp, pr, h, done_prev=done_prev)
 
-                act_buf[t] = a
-                lp_buf[t] = lp.float()
-                val_buf[t] = v.float()
-                rew_buf[t] = rew
-                done_buf[t] = done.float()
-                ep_return += rew
+                    sp_next, pr_next, comp = env.step(a, frame_skip=FRAME_SKIP)
+                    ep_steps += 1
+                    total_env_steps += B
 
-                if done.any():
-                    done_ids = torch.nonzero(done, as_tuple=False).reshape(-1)
-                    done_id_list = done_ids.tolist()
-                    for idx in done_id_list:
-                        t_ep = int(ep_tiers[idx].item())
-                        w_ep = bool(comp[idx].item())
-                        curriculum.record_episode(t_ep, w_ep)
-                        completed_ep_returns.append(float(ep_return[idx].item()))
-                        completed_ep_wins.append(1 if w_ep else 0)
+                    # High-water vertical progress reward (non-farmable)
+                    delta_tiles = torch.clamp_min((best_y - env.y) / float(TILE_SIZE), 0.0)
+                    best_y = torch.minimum(best_y, env.y)
+                    rew = 0.25 * delta_tiles + time_pen
 
-                    # Per-slot replacement on done (never aborts active episodes mid-climb!)
-                    if cfg.refresh_on_done:
-                        new_specs = [gen.generate_tower(tier=curriculum.sample_tier()) for _ in done_id_list]
-                        sp_reset, pr_reset = env.replace_levels(new_specs, env_mask=done)
-                        new_tiers_t = torch.tensor([s.tier for s in new_specs], dtype=torch.long, device=device)
-                        new_max_t = torch.tensor(
-                            [_max_steps_for_tier(int(s.tier), cfg.max_episode_steps_mult) for s in new_specs],
-                            dtype=torch.long,
-                            device=device,
-                        )
-                        ep_tiers[done_ids] = new_tiers_t
-                        ep_max_steps[done_ids] = new_max_t
+                    # Vectorized GPU chunk milestone bonus (zero CPU sync!)
+                    if cfg.chunk_milestone_bonus > 0.0:
+                        gain, ep_max_chunk = compute_chunk_milestone_update(env.y, chunk_ys_tensor, ep_max_chunk)
+                        rew = rew + cfg.chunk_milestone_bonus * gain.float()
+                        chunk_milestones_tensor = chunk_milestones_tensor + gain.sum()
+
+                    # Vectorized summit completion bonus (zero comp.any() sync!)
+                    par_steps = torch.clamp_min(ep_max_steps.float() * 0.45, 60.0)
+                    if curriculum.speed_ramp > 0.0:
+                        ratio = torch.clamp(par_steps / torch.clamp_min(ep_steps.float(), 1.0), 0.0, 2.0)
+                        summit_rew = 20.0 + curriculum.speed_ramp * 15.0 * ratio
                     else:
-                        sp_reset, pr_reset = env.reset(env_mask=done)
+                        summit_rew = 20.0
+                    rew = rew + torch.where(comp, summit_rew, 0.0)
 
-                    best_y = torch.where(done, env.y, best_y)
-                    ep_steps = torch.where(done, torch.zeros_like(ep_steps), ep_steps)
-                    ep_return = torch.where(done, torch.zeros_like(ep_return), ep_return)
-                    ep_max_chunk = torch.where(done, torch.zeros_like(ep_max_chunk), ep_max_chunk)
-                    sp = torch.where(done[:, None, None, None], sp_reset, sp_next)
-                    pr = torch.where(done[:, None], pr_reset, pr_next)
-                else:
-                    sp = sp_next
-                    pr = pr_next
-                done_prev = done
+                    timeout = ep_steps >= ep_max_steps
+                    trunc = timeout & (~comp)
+                    done = comp | timeout
 
-            # Bootstrap value for GAE end-of-rollout
-            _, _, last_val, _ = model.act(sp, pr, h, done_prev=done_prev)
-            last_val = last_val.float()
+                    act_buf[t] = a
+                    lp_buf[t] = lp.float()
+                    val_buf[t] = v.float()
+                    done_buf[t] = done.float()
 
-        # GAE(lambda) — done_buf zeroes nxt_val across episode resets while truncs already received V(s_final)
-        adv_buf = torch.zeros_like(rew_buf)
-        last_gae = torch.zeros(B, dtype=torch.float32, device=device)
-        for t in reversed(range(T)):
-            nxt_non_term = 1.0 - done_buf[t]
-            nxt_val = last_val if t == T - 1 else val_buf[t + 1]
-            delta = rew_buf[t] + cfg.gamma * nxt_val * nxt_non_term - val_buf[t]
-            last_gae = delta + cfg.gamma * cfg.gae_lambda * nxt_non_term * last_gae
-            adv_buf[t] = last_gae
-        ret_buf = adv_buf + val_buf
+                    if done.any():
+                        # Proper timeout truncation bootstrapping: add gamma * V(s_final_before_reset)
+                        if trunc.any():
+                            t_ids = torch.nonzero(trunc, as_tuple=False).reshape(-1)
+                            if amp_enabled:
+                                with torch.autocast("cuda", dtype=amp_dtype):
+                                    _, _, v_boot, _ = model.act(sp_next[t_ids], pr_next[t_ids], h[:, t_ids])
+                            else:
+                                _, _, v_boot, _ = model.act(sp_next[t_ids], pr_next[t_ids], h[:, t_ids])
+                            rew[t_ids] += cfg.gamma * v_boot.float()
 
-        # PPO update: re-shuffle every epoch, tensor_split drops ZERO remainder envs, VRAM-safe mb_count
-        model.train()
-        mb_count = _compute_minibatch_count(B, T, cfg.minibatches, cfg.max_frames_per_mb)
-        pg_losses: list[float] = []
-        vf_losses: list[float] = []
-        entropies: list[float] = []
+                        rew_buf[t] = rew
+                        ep_return += rew
 
-        for _epoch in range(cfg.ppo_epochs):
-            env_perm = torch.randperm(B, device=device)
-            mb_splits = torch.tensor_split(env_perm, mb_count)
-            for mb_idx in mb_splits:
-                if len(mb_idx) == 0:
-                    continue
-                mb_adv = adv_buf[:, mb_idx]
-                mb_adv = (mb_adv - mb_adv.mean()) / (mb_adv.std() + 1e-8)
+                        done_ids = torch.nonzero(done, as_tuple=False).reshape(-1)
+                        done_id_list = done_ids.tolist()
+                        for idx in done_id_list:
+                            t_ep = int(ep_tiers[idx].item())
+                            w_ep = bool(comp[idx].item())
+                            curriculum.record_episode(t_ep, w_ep)
+                            completed_ep_returns.append(float(ep_return[idx].item()))
+                            completed_ep_wins.append(1 if w_ep else 0)
 
-                optimizer.zero_grad(set_to_none=True)
-                if amp_enabled:
-                    with torch.autocast("cuda", dtype=amp_dtype):
+                        # Per-slot replacement on done (never aborts active episodes mid-climb!)
+                        if cfg.refresh_on_done:
+                            new_tiers = [curriculum.sample_tier() for _ in done_id_list]
+                            if producer is not None:
+                                new_specs = producer.get_batch(new_tiers)
+                            else:
+                                new_specs = [gen.generate_tower(tier=tier_i) for tier_i in new_tiers]
+                            sp_reset, pr_reset = env.replace_levels(new_specs, env_mask=done)
+                            chunk_ys_tensor = _update_chunk_ys_rows(chunk_ys_tensor, done_ids, new_specs)
+                            new_tiers_t = torch.tensor([s.tier for s in new_specs], dtype=torch.long, device=device)
+                            new_max_t = _sample_episode_max_steps(
+                                [int(s.tier) for s in new_specs],
+                                cfg.max_episode_steps_mult,
+                                cfg.episode_timeout_jitter,
+                                ep_rng,
+                                device,
+                            )
+                            ep_tiers[done_ids] = new_tiers_t
+                            ep_max_steps[done_ids] = new_max_t
+                        else:
+                            sp_reset, pr_reset = env.reset(env_mask=done)
+                            ep_max_steps[done_ids] = _sample_episode_max_steps(
+                                ep_tiers[done_ids].tolist(),
+                                cfg.max_episode_steps_mult,
+                                cfg.episode_timeout_jitter,
+                                ep_rng,
+                                device,
+                            )
+
+                        best_y = torch.where(done, env.y, best_y)
+                        ep_steps = torch.where(done, torch.zeros_like(ep_steps), ep_steps)
+                        ep_return = torch.where(done, torch.zeros_like(ep_return), ep_return)
+                        ep_max_chunk = torch.where(done, torch.zeros_like(ep_max_chunk), ep_max_chunk)
+                        sp = torch.where(done[:, None, None, None], sp_reset, sp_next)
+                        pr = torch.where(done[:, None], pr_reset, pr_next)
+                    else:
+                        rew_buf[t] = rew
+                        ep_return += rew
+                        sp = sp_next
+                        pr = pr_next
+                    done_prev = done
+
+                # Bootstrap value for GAE end-of-rollout
+                _, _, last_val, _ = model.act(sp, pr, h, done_prev=done_prev)
+                last_val = last_val.float()
+
+            chunk_milestones_hit = int(chunk_milestones_tensor.item())
+
+            # GAE(lambda) — done_buf zeroes nxt_val across episode resets while truncs already received V(s_final)
+            adv_buf = torch.zeros_like(rew_buf)
+            last_gae = torch.zeros(B, dtype=torch.float32, device=device)
+            for t in reversed(range(T)):
+                nxt_non_term = 1.0 - done_buf[t]
+                nxt_val = last_val if t == T - 1 else val_buf[t + 1]
+                delta = rew_buf[t] + cfg.gamma * nxt_val * nxt_non_term - val_buf[t]
+                last_gae = delta + cfg.gamma * cfg.gae_lambda * nxt_non_term * last_gae
+                adv_buf[t] = last_gae
+            ret_buf = adv_buf + val_buf
+
+            # PPO update: re-shuffle every epoch, tensor_split drops ZERO remainder envs, VRAM-safe mb_count
+            model.train()
+            mb_count = _compute_minibatch_count(B, T, cfg.minibatches, cfg.max_frames_per_mb)
+            pg_losses: list[float] = []
+            vf_losses: list[float] = []
+            entropies: list[float] = []
+
+            for _epoch in range(cfg.ppo_epochs):
+                env_perm = torch.randperm(B, device=device)
+                mb_splits = torch.tensor_split(env_perm, mb_count)
+                for mb_idx in mb_splits:
+                    if len(mb_idx) == 0:
+                        continue
+                    mb_adv = adv_buf[:, mb_idx]
+                    mb_adv = (mb_adv - mb_adv.mean()) / (mb_adv.std() + 1e-8)
+
+                    optimizer.zero_grad(set_to_none=True)
+                    if amp_enabled:
+                        with torch.autocast("cuda", dtype=amp_dtype):
+                            new_lp, new_v, ent = model.evaluate_sequences(
+                                sp_buf[:, mb_idx],
+                                pr_buf[:, mb_idx],
+                                act_buf[:, mb_idx],
+                                done_prev_buf[:, mb_idx],
+                                h0[:, mb_idx],
+                            )
+                            ratio = torch.exp(new_lp - lp_buf[:, mb_idx])
+                            surr1 = ratio * mb_adv
+                            surr2 = torch.clamp(ratio, 1.0 - cfg.clip_coef, 1.0 + cfg.clip_coef) * mb_adv
+                            pg_loss = -torch.min(surr1, surr2).mean()
+                            vf_loss = 0.5 * ((new_v - ret_buf[:, mb_idx]) ** 2).mean()
+                            ent_mean = ent.mean()
+                            loss = pg_loss + cfg.vf_coef * vf_loss - ent_coef * ent_mean
+                    else:
                         new_lp, new_v, ent = model.evaluate_sequences(
                             sp_buf[:, mb_idx],
                             pr_buf[:, mb_idx],
@@ -360,135 +600,136 @@ def train_ppo(
                         vf_loss = 0.5 * ((new_v - ret_buf[:, mb_idx]) ** 2).mean()
                         ent_mean = ent.mean()
                         loss = pg_loss + cfg.vf_coef * vf_loss - ent_coef * ent_mean
-                else:
-                    new_lp, new_v, ent = model.evaluate_sequences(
-                        sp_buf[:, mb_idx],
-                        pr_buf[:, mb_idx],
-                        act_buf[:, mb_idx],
-                        done_prev_buf[:, mb_idx],
-                        h0[:, mb_idx],
-                    )
-                    ratio = torch.exp(new_lp - lp_buf[:, mb_idx])
-                    surr1 = ratio * mb_adv
-                    surr2 = torch.clamp(ratio, 1.0 - cfg.clip_coef, 1.0 + cfg.clip_coef) * mb_adv
-                    pg_loss = -torch.min(surr1, surr2).mean()
-                    vf_loss = 0.5 * ((new_v - ret_buf[:, mb_idx]) ** 2).mean()
-                    ent_mean = ent.mean()
-                    loss = pg_loss + cfg.vf_coef * vf_loss - ent_coef * ent_mean
 
-                loss.backward()
-                nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
-                optimizer.step()
+                    loss.backward()
+                    nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
+                    optimizer.step()
 
-                pg_losses.append(float(pg_loss.item()))
-                vf_losses.append(float(vf_loss.item()))
-                entropies.append(float(ent_mean.item()))
+                    pg_losses.append(float(pg_loss.item()))
+                    vf_losses.append(float(vf_loss.item()))
+                    entropies.append(float(ent_mean.item()))
 
-        upd_dt = time.perf_counter() - t_upd
-        fps_dec = (B * T) / max(upd_dt, 1e-6)
-        fps_phys = fps_dec * FRAME_SKIP
+            upd_dt = time.perf_counter() - t_upd
+            fps_dec = (B * T) / max(upd_dt, 1e-6)
+            fps_phys = fps_dec * FRAME_SKIP
 
-        metric_row: dict = {
-            "ts": round(time.time(), 2),
-            "update": upd,
-            "total_env_steps": total_env_steps,
-            "total_physics_frames": total_env_steps * FRAME_SKIP,
-            "device": str(device),
-            "decision_hz": 30,
-            "decision_fps": round(fps_dec, 1),
-            "physics_fps": round(fps_phys, 1),
-            "frontier_tier": curriculum.frontier_tier,
-            "speed_ramp": round(curriculum.speed_ramp, 3),
-            "ent_coef": round(ent_coef, 5),
-            "minibatches_used": mb_count,
-            "chunk_milestones_hit": chunk_milestones_hit,
-            "train_win_rates": {str(t): round(v, 4) for t, v in curriculum.all_win_rates().items()},
-            "ep_return_mean": round(sum(completed_ep_returns) / len(completed_ep_returns), 3) if completed_ep_returns else None,
-            "ep_win_rate": round(sum(completed_ep_wins) / len(completed_ep_wins), 4) if completed_ep_wins else None,
-            "pg_loss": round(sum(pg_losses) / max(1, len(pg_losses)), 5),
-            "vf_loss": round(sum(vf_losses) / max(1, len(vf_losses)), 5),
-            "entropy": round(sum(entropies) / max(1, len(entropies)), 4),
-            "elapsed_s": round(time.perf_counter() - t_start, 2),
-        }
+            metric_row: dict = {
+                "ts": round(time.time(), 2),
+                "update": upd,
+                "total_env_steps": total_env_steps,
+                "total_physics_frames": total_env_steps * FRAME_SKIP,
+                "device": str(device),
+                "decision_hz": 30,
+                "decision_fps": round(fps_dec, 1),
+                "physics_fps": round(fps_phys, 1),
+                "frontier_tier": curriculum.frontier_tier,
+                "speed_ramp": round(curriculum.speed_ramp, 3),
+                "ent_coef": round(ent_coef, 5),
+                "minibatches_used": mb_count,
+                "chunk_milestones_hit": chunk_milestones_hit,
+                "sp_buf_dtype": str(buf_dtype).replace("torch.", ""),
+                "async_procgen": producer is not None,
+                "train_win_rates": {str(t): round(v, 4) for t, v in curriculum.all_win_rates().items()},
+                "ep_return_mean": round(sum(completed_ep_returns) / len(completed_ep_returns), 3) if completed_ep_returns else None,
+                "ep_win_rate": round(sum(completed_ep_wins) / len(completed_ep_wins), 4) if completed_ep_wins else None,
+                "pg_loss": round(sum(pg_losses) / max(1, len(pg_losses)), 5),
+                "vf_loss": round(sum(vf_losses) / max(1, len(vf_losses)), 5),
+                "entropy": round(sum(entropies) / max(1, len(entropies)), 4),
+                "elapsed_s": round(time.perf_counter() - t_start, 2),
+            }
 
-        did_eval = bool(cfg.eval_every > 0 and (upd % cfg.eval_every == 0 or upd == start_update + cfg.total_updates))
-        time_up = bool(cfg.max_duration_seconds > 0.0 and (time.perf_counter() - t_start) >= cfg.max_duration_seconds)
-        if did_eval or time_up:
-            val_res = eval_val_suite(model, device=device, val_path=VAL_SUITE_PATH)
-            off_res = eval_official_sim(
-                model,
-                device=device,
-                max_seconds=cfg.eval_official_max_seconds,
-                official_path=OFFICIAL_LEVEL_PATH,
-            )
-            curr_ev = curriculum.step_eval(val_res["tier_win_rates"])
-
-            metric_row["val_overall_win_rate"] = val_res["overall_win_rate"]
-            metric_row["val_overall_mean_prog_pct"] = val_res["overall_mean_prog_pct"]
-            metric_row["val_tier_win_rates"] = {str(k): v for k, v in val_res["tier_win_rates"].items()}
-            metric_row["val_tier_mean_prog_pct"] = {str(k): v for k, v in val_res["tier_mean_prog_pct"].items()}
-            metric_row["archetype_win_rates"] = val_res["archetype_win_rates"]
-            metric_row["sim_official_completed"] = off_res["completed"]
-            metric_row["sim_official_progress_pct"] = off_res["progress_pct"]
-            metric_row["sim_official_time_s"] = off_res["time_s"]
-            metric_row["curriculum_advanced"] = curr_ev["advanced"]
-
-            meta_now = _build_meta(
-                {
-                    "sim_official_progress_pct": off_res["progress_pct"],
-                    "sim_official_completed": off_res["completed"],
-                    "sim_official_time_s": off_res["time_s"],
-                    "val_overall_win_rate": val_res["overall_win_rate"],
-                }
-            )
-
-            if val_res["overall_win_rate"] >= best_val_wr:
-                best_val_wr = val_res["overall_win_rate"]
-                meta_now["best_val_wr"] = best_val_wr
-                save_checkpoint(ckpt_dir / "best_val.pt", model, optimizer, curriculum.state_dict(), meta_now)
-
-            is_new_off_pb = False
-            if off_res["completed"] and (off_res["time_s"] < best_off_time or best_off_prog < 100.0):
-                is_new_off_pb = True
-                best_off_prog = 100.0
-                best_off_time = off_res["time_s"]
-            elif (not off_res["completed"]) and off_res["progress_pct"] > best_off_prog:
-                is_new_off_pb = True
-                best_off_prog = off_res["progress_pct"]
-            if is_new_off_pb:
-                meta_now["best_off_prog"] = best_off_prog
-                meta_now["best_off_time"] = best_off_time
-                save_checkpoint(ckpt_dir / "best_official_sim.pt", model, optimizer, curriculum.state_dict(), meta_now)
-
-        _append_metric(metrics_path, metric_row)
-        last_summary = metric_row
-
-        if did_eval or upd % 10 == 0 or time_up:
-            extra_eval = ""
+            did_eval = bool(cfg.eval_every > 0 and (upd % cfg.eval_every == 0 or upd == start_update + cfg.total_updates))
+            time_up = bool(cfg.max_duration_seconds > 0.0 and (time.perf_counter() - t_start) >= cfg.max_duration_seconds)
             if did_eval or time_up:
-                extra_eval = (
-                    f" | val_wr={metric_row.get('val_overall_win_rate', 0.0):.3f}"
-                    f" val_prog={metric_row.get('val_overall_mean_prog_pct', 0.0):.1f}%"
-                    f" off_prog={metric_row.get('sim_official_progress_pct', 0.0):.1f}%"
+                t_eval0 = time.perf_counter()
+                val_res, off_res = eval_combined_sim(
+                    model,
+                    device=device,
+                    val_path=VAL_SUITE_PATH,
+                    official_path=OFFICIAL_LEVEL_PATH,
+                    max_official_seconds=cfg.eval_official_max_seconds,
+                    stall_patience_s=cfg.eval_stall_patience_s,
                 )
-            print(
-                f"[upd {upd}] {metric_row['physics_fps']:,.0f} phys FPS | T{curriculum.frontier_tier}"
-                f" | ret={metric_row['ep_return_mean']} | ent={metric_row['entropy']:.3f}"
-                f"{extra_eval} | {metric_row['elapsed_s']:.0f}s",
-                flush=True,
+                eval_dt_s = time.perf_counter() - t_eval0
+                curr_ev = curriculum.step_eval(val_res["tier_win_rates"])
+                if producer is not None:
+                    producer.set_frontier_tier(curriculum.frontier_tier)
+
+                metric_row["eval_dt_s"] = round(eval_dt_s, 2)
+                metric_row["val_overall_win_rate"] = val_res["overall_win_rate"]
+                metric_row["val_overall_mean_prog_pct"] = val_res["overall_mean_prog_pct"]
+                metric_row["val_tier_win_rates"] = {str(k): v for k, v in val_res["tier_win_rates"].items()}
+                metric_row["val_tier_mean_prog_pct"] = {str(k): v for k, v in val_res["tier_mean_prog_pct"].items()}
+                metric_row["archetype_win_rates"] = val_res["archetype_win_rates"]
+                metric_row["sim_official_completed"] = off_res["completed"]
+                metric_row["sim_official_progress_pct"] = off_res["progress_pct"]
+                metric_row["sim_official_time_s"] = off_res["time_s"]
+                metric_row["curriculum_advanced"] = curr_ev["advanced"]
+
+                meta_now = _build_meta(
+                    {
+                        "sim_official_progress_pct": off_res["progress_pct"],
+                        "sim_official_completed": off_res["completed"],
+                        "sim_official_time_s": off_res["time_s"],
+                        "val_overall_win_rate": val_res["overall_win_rate"],
+                    }
+                )
+
+                if val_res["overall_win_rate"] >= best_val_wr:
+                    best_val_wr = val_res["overall_win_rate"]
+                    meta_now["best_val_wr"] = best_val_wr
+                    save_checkpoint(ckpt_dir / "best_val.pt", model, optimizer, curriculum.state_dict(), meta_now)
+
+                is_new_off_pb = False
+                if off_res["completed"] and (off_res["time_s"] < best_off_time or best_off_prog < 100.0):
+                    is_new_off_pb = True
+                    best_off_prog = 100.0
+                    best_off_time = off_res["time_s"]
+                elif (not off_res["completed"]) and off_res["progress_pct"] > best_off_prog:
+                    is_new_off_pb = True
+                    best_off_prog = off_res["progress_pct"]
+                if is_new_off_pb:
+                    meta_now["best_off_prog"] = best_off_prog
+                    meta_now["best_off_time"] = best_off_time
+                    save_checkpoint(ckpt_dir / "best_official_sim.pt", model, optimizer, curriculum.state_dict(), meta_now)
+
+            _append_metric(metrics_path, metric_row)
+            last_summary = metric_row
+
+            if did_eval or upd % 10 == 0 or time_up:
+                extra_eval = ""
+                if did_eval or time_up:
+                    extra_eval = (
+                        f" | val_wr={metric_row.get('val_overall_win_rate', 0.0):.3f}"
+                        f" val_prog={metric_row.get('val_overall_mean_prog_pct', 0.0):.1f}%"
+                        f" off_prog={metric_row.get('sim_official_progress_pct', 0.0):.1f}%"
+                    )
+                print(
+                    f"[upd {upd}] {metric_row['physics_fps']:,.0f} phys FPS | T{curriculum.frontier_tier}"
+                    f" | ret={metric_row['ep_return_mean']} | ent={metric_row['entropy']:.3f}"
+                    f"{extra_eval} | {metric_row['elapsed_s']:.0f}s",
+                    flush=True,
+                )
+
+            did_save = bool(
+                cfg.save_every > 0 and (upd % cfg.save_every == 0 or upd == start_update + cfg.total_updates)
             )
+            if did_save or time_up:
+                save_checkpoint(ckpt_dir / "latest.pt", model, optimizer, curriculum.state_dict(), _build_meta())
 
-        did_save = bool(
-            cfg.save_every > 0 and (upd % cfg.save_every == 0 or upd == start_update + cfg.total_updates)
-        )
-        if did_save or time_up:
-            save_checkpoint(ckpt_dir / "latest.pt", model, optimizer, curriculum.state_dict(), _build_meta())
+            now_t = time.perf_counter()
+            did_sync_step = bool(cfg.sync_every > 0 and upd % cfg.sync_every == 0)
+            did_sync_time = bool(
+                cfg.sync_interval_minutes > 0.0 and (now_t - last_sync_t) >= cfg.sync_interval_minutes * 60.0
+            )
+            if sync_callback is not None and (did_sync_step or did_sync_time or time_up):
+                sync_callback(ckpt_dir)
+                last_sync_t = time.perf_counter()
 
-        did_sync = bool(sync_callback is not None and cfg.sync_every > 0 and upd % cfg.sync_every == 0)
-        if did_sync or (time_up and sync_callback is not None):
-            sync_callback(ckpt_dir)
-
-        if time_up:
-            break
+            if time_up:
+                break
+    finally:
+        if producer is not None:
+            producer.close()
 
     return last_summary

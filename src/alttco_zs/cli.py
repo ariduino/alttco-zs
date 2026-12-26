@@ -84,7 +84,12 @@ def train(
     max_frames_per_mb: int = 4096,
     save_every: int = 10,
     sync_every: int = 0,
+    sync_interval_minutes: float = 10.0,
     refresh_on_done: bool = True,
+    async_procgen: bool = True,
+    no_async_procgen: bool = False,
+    compile_mode: str = "",
+    eval_stall_patience_s: float = 25.0,
     resume: str = "",
     seed: int = 42,
     max_minutes: float = 0.0,
@@ -102,16 +107,20 @@ def train(
         start_tier=start_tier,
         eval_every=eval_every,
         eval_official_max_seconds=eval_official_seconds,
+        eval_stall_patience_s=eval_stall_patience_s,
         max_frames_per_mb=max_frames_per_mb,
         save_every=save_every,
         sync_every=sync_every,
+        sync_interval_minutes=sync_interval_minutes,
         refresh_on_done=refresh_on_done,
+        async_procgen=(async_procgen and not no_async_procgen),
+        compile_mode=compile_mode,
         resume_path=resume or None,
         seed=seed,
         max_duration_seconds=max_minutes * 60.0,
         domain_rand=not no_domain_rand,
     )
-    cb = (lambda _d: push_runs_sync()) if sync_every > 0 else None
+    cb = (lambda _d: push_runs_sync()) if (sync_every > 0 or sync_interval_minutes > 0.0) else None
     summary = train_ppo(cfg, sync_callback=cb)
     console.print(summary)
 
@@ -164,9 +173,67 @@ def cmd_sync_push() -> None:
 
 
 @app.command()
+def bench(
+    device: str = "auto",
+    num_envs: int = 128,
+    rollout_len: int = 64,
+    updates: int = 5,
+    compile_mode: str = "",
+    sp_buf_dtype: str = "auto",
+) -> None:
+    """Benchmark v2 training throughput in a temp dir and estimate M frames / Colab CU."""
+    import tempfile
+
+    from .train.ppo import TrainConfig, train_ppo
+
+    with tempfile.TemporaryDirectory(prefix="alttco_zs_bench_") as td:
+        td_path = Path(td)
+        cfg = TrainConfig(
+            device=device,
+            num_envs=num_envs,
+            rollout_len=rollout_len,
+            total_updates=updates,
+            eval_every=0,
+            save_every=0,
+            sync_every=0,
+            sync_interval_minutes=0.0,
+            async_procgen=True,
+            compile_mode=compile_mode,
+            sp_buf_dtype=sp_buf_dtype,
+            checkpoints_dir=str(td_path / "ckpt"),
+            metrics_path=str(td_path / "metrics.jsonl"),
+        )
+        summary = train_ppo(cfg)
+
+    phys_fps = float(summary.get("physics_fps", 0.0))
+    dec_fps = float(summary.get("decision_fps", 0.0))
+    frames_per_hr = phys_fps * 3600.0
+    console.print(
+        f"[bold green]Bench done[/bold green] ({summary.get('device')}, B={num_envs}, T={rollout_len}, "
+        f"compile={compile_mode or 'off'}, sp_buf={sp_buf_dtype}): "
+        f"[bold]{phys_fps:,.0f} phys FPS[/bold] ({dec_fps:,.0f} dec FPS)"
+    )
+    console.print("Estimated Million physics frames / Colab Compute Unit (at this FPS):")
+    for label, cu_per_hr in (
+        ("T4 Standard", 1.8),
+        ("L4 Standard", 4.4),
+        ("L4 High-RAM", 5.1),
+        ("A100", 13.5),
+    ):
+        mf_cu = (frames_per_hr / cu_per_hr) / 1e6
+        console.print(f"  - {label:12s} (~{cu_per_hr:4.1f} CU/hr): {mf_cu:6.1f} M frames/CU")
+
+
+@app.command()
 def dashboard(host: str = DASHBOARD_HOST, port: int = DASHBOARD_PORT) -> None:
-    """Start the standalone monitoring dashboard & Infinite Tower Demo (port 8001)."""
-    console.print(f"[green]Starting ALTTCO Zero-Shot Dashboard[/green] at http://{host}:{port}")
+    """Start the standalone monitoring dashboard, phone monitor & Infinite Tower Demo (port 8001)."""
+    from .dashboard.server import _detect_lan_ip
+
+    console.print(f"[green]Starting ALTTCO Zero-Shot Dashboard[/green] at http://127.0.0.1:{port} (bound {host}:{port})")
+    if host == "0.0.0.0":
+        lan_ip = _detect_lan_ip()
+        if lan_ip:
+            console.print(f"[cyan]Read-only Phone Monitor (Wi-Fi):[/cyan] http://{lan_ip}:{port}/monitor")
     uvicorn.run("alttco_zs.dashboard.server:app", host=host, port=port, reload=False)
 
 

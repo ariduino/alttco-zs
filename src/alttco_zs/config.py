@@ -30,7 +30,7 @@ EVALS_DIR = Path(os.environ.get("ALTTCO_ZS_EVALS_DIR", str(PROJECT_ROOT / "evals
 EVALS_HISTORY_PATH = EVALS_DIR / "history.jsonl"
 
 GODOT_BIN = os.environ.get("ALTTCO_GODOT_BIN", "/Applications/Godot.app/Contents/MacOS/Godot")
-DASHBOARD_HOST = os.environ.get("ALTTCO_ZS_HOST", "127.0.0.1")
+DASHBOARD_HOST = os.environ.get("ALTTCO_ZS_HOST", "0.0.0.0")
 DASHBOARD_PORT = int(os.environ.get("ALTTCO_ZS_PORT", "8001"))
 
 GODOT_OVERLAY_DIR = Path(__file__).resolve().parent / "eval" / "godot_overlay"

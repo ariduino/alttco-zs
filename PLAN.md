@@ -1,6 +1,6 @@
 # ALTTCO Zero-Shot Level-Beater AI — Master Plan
 
-> **Status:** Planning only — no source code or training jobs created yet.
+> **Status:** v1 complete & running on Colab L4; v2 planning in progress (no v2 source code modified yet).
 > **Project root:** `/Users/ari/Documents/Team Diode/TAS/ALTTCO zero-shot/`
 
 ## 1. Goal
@@ -104,6 +104,7 @@ Extracted read-only from `ALTTCO/scenes/level.tscn` (via `work/level_info.json`)
 | **Phase 2** | [plans/02_PROCGEN_AND_INFINITE_TOWER.md](plans/02_PROCGEN_AND_INFINITE_TOWER.md) | 70/30 chunk generator, solvability verifier, frozen `val_suite.npz`, `official_level.npz`, chunk/infinite inspector | 100% of sampled chunks pass solvability verification; visual inspection confirms ALTTCO-like puzzle style and clean infinite streaming |
 | **Phase 3** | [plans/03_OBS_MODEL_AND_TRAINING.md](plans/03_OBS_MODEL_AND_TRAINING.md) | `33×33×9` obs builder, IMPALA-CNN+GRU policy, Recurrent PPO + auto-curriculum + speed ramp | Mac MPS smoke test demonstrates clear Tier 1 (`40`-tile) learning curve and checkpoint resume |
 | **Phase 4** | [plans/04_COLAB_EVAL_AND_DASHBOARD.md](plans/04_COLAB_EVAL_AND_DASHBOARD.md) | GitHub sync workflow, Colab L4/A100 notebook, dual official-level evaluator, port `8001` dashboard, Infinite Tower live demo | Colab resumes cleanly from GitHub; Mac pulls checkpoints and runs verified real-Godot Frame-0 official evals; port `8001` dashboard & Infinite Tower demo run cleanly alongside untouched port `8000` |
+| **Phase 5 (v2)** | [plans/05_V2_THROUGHPUT_AND_SCALING.md](plans/05_V2_THROUGHPUT_AND_SCALING.md) | Zero-sync GPU chunk rewards, async procgen queue, fused cuDNN GRU fast path, `torch.compile`, `bf16` rollout buffer, combined stall-exiting eval, **plus read-only Mobile Phone Monitor (`0.0.0.0:8001/monitor` + optional GitHub Pages cellular viewer)** | L4 training throughput lifted from `~13k` to `50k–100k+` physics FPS (4×–8× more frames/CU); LAN read-only `403` guard & `/monitor` verified; numerical parity & all tests pass |
 
 ---
 
