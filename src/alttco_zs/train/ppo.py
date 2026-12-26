@@ -463,6 +463,21 @@ def train_ppo(
         _append_metric(metrics_path, metric_row)
         last_summary = metric_row
 
+        if did_eval or upd % 10 == 0 or time_up:
+            extra_eval = ""
+            if did_eval or time_up:
+                extra_eval = (
+                    f" | val_wr={metric_row.get('val_overall_win_rate', 0.0):.3f}"
+                    f" val_prog={metric_row.get('val_overall_mean_prog_pct', 0.0):.1f}%"
+                    f" off_prog={metric_row.get('sim_official_progress_pct', 0.0):.1f}%"
+                )
+            print(
+                f"[upd {upd}] {metric_row['physics_fps']:,.0f} phys FPS | T{curriculum.frontier_tier}"
+                f" | ret={metric_row['ep_return_mean']} | ent={metric_row['entropy']:.3f}"
+                f"{extra_eval} | {metric_row['elapsed_s']:.0f}s",
+                flush=True,
+            )
+
         did_save = bool(
             cfg.save_every > 0 and (upd % cfg.save_every == 0 or upd == start_update + cfg.total_updates)
         )
