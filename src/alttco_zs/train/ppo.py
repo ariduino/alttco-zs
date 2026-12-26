@@ -25,7 +25,7 @@ from ..sim.domain_rand import DomainRandConfig
 from ..sim.env_batch import ALTTCOBatchEnv
 from ..sim.level_batch import LevelSpec
 from .curriculum import CurriculumController
-from .telemetry import StatusTracker, collect_memory_stats
+from .telemetry import CpuMonitor, StatusTracker, collect_memory_stats
 
 
 def _procgen_worker_batch(seed: int, tier: int, count: int) -> list[LevelSpec]:
@@ -67,6 +67,7 @@ class TrainConfig:
     seed: int = 42
     domain_rand: bool = True
     use_amp: bool = True
+    channels_last: bool = True
     cnn_widths: tuple[int, int, int] = (32, 64, 64)
     gru_hidden: int = 256
     resume_path: str | None = None
@@ -461,9 +462,23 @@ def train_ppo(
     best_off_time = 1e9
     ent_anneal_updates = max(cfg.ent_anneal_updates, cfg.total_updates)
 
+    def _make_optimizer(m: IMPALAGRUActorCritic) -> torch.optim.Adam:
+        if device.type == "cuda":
+            try:
+                return torch.optim.Adam(m.parameters(), lr=cfg.lr, eps=1e-5, fused=True)
+            except (TypeError, RuntimeError):
+                pass
+        return torch.optim.Adam(m.parameters(), lr=cfg.lr, eps=1e-5)
+
+    if device.type == "cuda":
+        torch.set_float32_matmul_precision("high")
+        torch.backends.cudnn.benchmark = True
+
     if cfg.resume_path and Path(cfg.resume_path).exists():
         model, payload = load_checkpoint(Path(cfg.resume_path), device=device)
-        optimizer = torch.optim.Adam(model.parameters(), lr=cfg.lr, eps=1e-5)
+        if cfg.channels_last and device.type == "cuda":
+            model.enable_channels_last(True)
+        optimizer = _make_optimizer(model)
         if "optimizer_state" in payload:
             optimizer.load_state_dict(payload["optimizer_state"])
         if "curriculum_state" in payload:
@@ -487,7 +502,9 @@ def train_ppo(
             gru_hidden=cfg.gru_hidden,
             cnn_widths=cfg.cnn_widths,
         ).to(device)
-        optimizer = torch.optim.Adam(model.parameters(), lr=cfg.lr, eps=1e-5)
+        if cfg.channels_last and device.type == "cuda":
+            model.enable_channels_last(True)
+        optimizer = _make_optimizer(model)
 
     B = cfg.num_envs
     T = cfg.rollout_len
@@ -537,6 +554,9 @@ def train_ppo(
     last_summary: dict = {}
     t_start = time.perf_counter()
     last_sync_t = t_start
+    cpu_mon = CpuMonitor()
+    run_id = f"{int(time.time()) % 1000000:06d}"
+    last_completed_upd = start_update
 
     sp_buf = torch.zeros((T, B, OBS_CHANNELS, OBS_WINDOW, OBS_WINDOW), dtype=buf_dtype, device=device)
     pr_buf = torch.zeros((T, B, PROP_DIM), dtype=torch.float32, device=device)
@@ -791,9 +811,11 @@ def train_ppo(
             fps_dec = (B * T) / max(upd_dt, 1e-6)
             fps_phys = fps_dec * FRAME_SKIP
             mem_stats = collect_memory_stats(device)
+            cpu_stats = cpu_mon.sample()
 
             metric_row: dict = {
                 "ts": round(time.time(), 2),
+                "run_id": run_id,
                 "update": upd,
                 "total_env_steps": total_env_steps,
                 "total_physics_frames": total_env_steps * FRAME_SKIP,
@@ -820,6 +842,7 @@ def train_ppo(
                 "entropy": round(sum(entropies) / max(1, len(entropies)), 4),
                 "elapsed_s": round(time.perf_counter() - t_start, 2),
                 **mem_stats,
+                **cpu_stats,
             }
 
             did_eval = bool(cfg.eval_every > 0 and (upd % cfg.eval_every == 0 or upd == start_update + cfg.total_updates))
@@ -886,6 +909,7 @@ def train_ppo(
 
             _append_metric(metrics_path, metric_row)
             last_summary = metric_row
+            last_completed_upd = upd
 
             tracker.set_state(
                 "training",
@@ -893,6 +917,7 @@ def train_ppo(
                 detail=f"{metric_row['physics_fps']:,.0f} phys FPS | T{curriculum.frontier_tier} | r={t_rollout_s:.2f}s rep={t_replace_s:.2f}s ppo={t_ppo_s:.2f}s",
                 update=upd,
                 mem=mem_stats,
+                cpu=cpu_stats,
                 extra={
                     "physics_fps": metric_row["physics_fps"],
                     "total_physics_frames": metric_row["total_physics_frames"],
@@ -937,6 +962,13 @@ def train_ppo(
                 break
         if owns_tracker:
             tracker.set_state("finished", "Idle (last run finished)", detail=f"Finished at update {last_summary.get('update', '?')}", update=last_summary.get("update"))
+    except KeyboardInterrupt:
+        if last_completed_upd > start_update:
+            upd = last_completed_upd
+            save_checkpoint(ckpt_dir / "latest.pt", model, optimizer, curriculum.state_dict(), _build_meta({"interrupted": True}))
+        if owns_tracker:
+            tracker.set_state("finished", "Idle (interrupted safely)", detail=f"Saved latest.pt at update {last_completed_upd}", update=last_completed_upd)
+        raise
     except Exception as exc:
         if owns_tracker:
             tracker.set_state("error", "Error", detail=str(exc)[:180])

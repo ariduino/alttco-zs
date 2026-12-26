@@ -85,6 +85,7 @@
   <section id="tab-overview" class="tab active">
     <div class="controls">
       <button class="primary" onclick="pullAndSync()">Pull runs-sync</button>
+      <button onclick="refreshOverview(true)">Refresh Now</button>
       <button onclick="triggerGodotEval()">Pull &amp; Test in Real Godot</button>
       <label style="display:flex;align-items:center;gap:6px;font-size:13px;color:var(--muted);">
         <input id="autoWatchChk" type="checkbox" onchange="toggleWatcher(this.checked)" />
@@ -108,6 +109,7 @@
       <div class="card"><div class="label">Real-Godot Official PB</div><div class="value" id="vGodotPB">—</div><div class="sub" id="vGodotPBSub">Authentic Frame-0</div></div>
       <div class="card"><div class="label">Val Unseen Win Rate</div><div class="value" id="vValWR">—</div><div class="sub" id="vValSub">50 frozen towers</div></div>
       <div class="card"><div class="label">Memory (VRAM / RAM)</div><div class="value" id="vMem">—</div><div class="sub" id="vMemSub">—</div></div>
+      <div class="card"><div class="label">CPU Usage</div><div class="value" id="vCpu">—</div><div class="sub" id="vCpuSub">—</div></div>
       <div class="card"><div class="label">Checkpoints</div><div class="value" id="vCkpts">0</div><div class="sub" id="vRemote">—</div></div>
     </div>
 
@@ -131,6 +133,11 @@
         <div class="label" style="margin-bottom:8px;">Throughput — Physics FPS</div>
         <canvas id="fpsChart" class="chart" width="560" height="220"></canvas>
       </div>
+    </div>
+
+    <div class="card" style="margin-bottom:16px;">
+      <div class="label" style="margin-bottom:8px;">CPU Utilization % (VM-wide incl. procgen workers)</div>
+      <canvas id="cpuChart" class="chart" width="1120" height="190"></canvas>
     </div>
 
     <div class="row2">
@@ -229,18 +236,48 @@ async function toggleWatcher(enabled) {
   await fetch(`/api/watcher/toggle?enabled=${enabled}`, {method: 'POST'});
 }
 
-function drawLineChart(canvasId, series, yMax=100, suffix='%') {
+function dedupeByUpdate(rows) {
+  const map = new Map();
+  for (const r of rows) {
+    if (r && r.update !== undefined) map.set(Number(r.update), r);
+  }
+  return Array.from(map.values()).sort((a, b) => Number(a.update) - Number(b.update));
+}
+
+function buildChronoSeries(rows, fn) {
+  const pts = [];
+  const breaks = [];
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    if (i > 0) {
+      const p = rows[i - 1];
+      const resetUpd = Number(r.update || 0) <= Number(p.update || 0);
+      const newRun = r.run_id && p.run_id && r.run_id !== p.run_id;
+      if (resetUpd || newRun) breaks.push(i);
+    }
+    const v = fn(r);
+    if (v !== null && v !== undefined && Number.isFinite(v)) pts.push([i, v]);
+  }
+  const labels = rows.length
+    ? [`upd ${rows[0].update}`, `upd ${rows[Math.floor((rows.length - 1) / 2)].update}`, `upd ${rows[rows.length - 1].update}`]
+    : [];
+  return {pts, breaks, maxX: Math.max(1, rows.length - 1), labels};
+}
+
+function drawLineChart(canvasId, series, yMax=100, suffix='%', opts={}) {
   const c = document.getElementById(canvasId);
   const ctx = c.getContext('2d');
-  const W = c.width, H = c.height, pad = 34;
+  const W = c.width, H = c.height, pad = 38, bot = 28;
   ctx.clearRect(0, 0, W, H);
   ctx.fillStyle = '#0e1422'; ctx.fillRect(0, 0, W, H);
   ctx.strokeStyle = '#243047'; ctx.lineWidth = 1;
   for (let i = 0; i <= 4; i++) {
-    const y = pad + (H - 2*pad) * i / 4;
+    const y = 14 + (H - 14 - bot) * i / 4;
     ctx.beginPath(); ctx.moveTo(pad, y); ctx.lineTo(W - 12, y); ctx.stroke();
     ctx.fillStyle = '#64748b'; ctx.font = '11px sans-serif';
-    ctx.fillText(Math.round(yMax * (1 - i/4)) + suffix, 4, y + 4);
+    const val = yMax * (1 - i / 4);
+    const lbl = (yMax >= 1000 && !suffix) ? `${Math.round(val / 1000)}k` : `${Math.round(val)}${suffix}`;
+    ctx.fillText(lbl, 4, y + 4);
   }
   const hasAny = series.some(s => s.pts.length > 0);
   if (!hasAny) {
@@ -248,31 +285,58 @@ function drawLineChart(canvasId, series, yMax=100, suffix='%') {
     ctx.fillText('No evaluation points yet', W/2 - 70, H/2);
     return;
   }
-  let maxX = 1;
-  series.forEach(s => s.pts.forEach(p => { if (p[0] > maxX) maxX = p[0]; }));
+  let minX = opts.minX !== undefined ? opts.minX : Infinity;
+  let maxX = opts.maxX !== undefined ? opts.maxX : -Infinity;
+  series.forEach(s => s.pts.forEach(p => { if (opts.minX === undefined && p[0] < minX) minX = p[0]; if (opts.maxX === undefined && p[0] > maxX) maxX = p[0]; }));
+  const spanX = Math.max(1, maxX - minX);
+  const xOf = (vx) => pad + (W - pad - 14) * ((vx - minX) / spanX);
+  const yOf = (vy) => H - bot - (H - 14 - bot) * Math.min(1, Math.max(0, vy / Math.max(1e-6, yMax)));
+
+  if (opts.breaks && opts.breaks.length) {
+    ctx.save();
+    ctx.strokeStyle = 'rgba(148,163,184,0.35)';
+    ctx.setLineDash([4, 4]);
+    for (const bx of opts.breaks) {
+      const x = xOf(bx);
+      ctx.beginPath(); ctx.moveTo(x, 14); ctx.lineTo(x, H - bot); ctx.stroke();
+    }
+    ctx.restore();
+  }
+
   series.forEach(s => {
     if (!s.pts.length) return;
     ctx.strokeStyle = s.color; ctx.lineWidth = 2;
     ctx.beginPath();
+    let prevX = -Infinity;
     s.pts.forEach((p, idx) => {
-      const x = pad + (W - pad - 14) * (p[0] / maxX);
-      const y = H - pad - (H - 2*pad) * Math.min(1, Math.max(0, p[1] / yMax));
-      if (idx === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      const x = xOf(p[0]);
+      const y = yOf(p[1]);
+      if (idx === 0 || x < prevX) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      prevX = x;
     });
     ctx.stroke();
-    // Draw dots
-    ctx.fillStyle = s.color;
-    s.pts.forEach(p => {
-      const x = pad + (W - pad - 14) * (p[0] / maxX);
-      const y = H - pad - (H - 2*pad) * Math.min(1, Math.max(0, p[1] / yMax));
-      ctx.beginPath(); ctx.arc(x, y, 2.8, 0, Math.PI*2); ctx.fill();
-    });
+    if (opts.dots !== false) {
+      ctx.fillStyle = s.color;
+      s.pts.forEach(p => {
+        ctx.beginPath(); ctx.arc(xOf(p[0]), yOf(p[1]), 2.6, 0, Math.PI*2); ctx.fill();
+      });
+    }
   });
+
+  const xLabels = opts.labels || [`upd ${Math.round(minX)}`, `upd ${Math.round((minX + maxX) / 2)}`, `upd ${Math.round(maxX)}`];
+  if (xLabels.length === 3) {
+    ctx.fillStyle = '#64748b'; ctx.font = '10px sans-serif';
+    ctx.fillText(xLabels[0], pad, H - 8);
+    ctx.fillText(xLabels[1], pad + (W - pad - 14) * 0.5 - 18, H - 8);
+    ctx.fillText(xLabels[2], W - 62, H - 8);
+  }
 }
 
-async function refreshOverview() {
+async function refreshOverview(fresh=false) {
   const [stRes, mRes, eRes] = await Promise.all([
-    fetch('/api/status'), fetch('/api/metrics?limit=500'), fetch('/api/evals?limit=50')
+    fetch(fresh ? '/api/status?fresh=1' : '/api/status', {cache: 'no-store'}),
+    fetch('/api/metrics?limit=500', {cache: 'no-store'}),
+    fetch('/api/evals?limit=50', {cache: 'no-store'})
   ]);
   const st = await stRes.json();
   const met = (await mRes.json()).rows || [];
@@ -316,6 +380,12 @@ async function refreshOverview() {
     document.getElementById('vMem').textContent = vStr;
     document.getElementById('vMemSub').textContent = `${rStr}${pkStr}`;
   }
+  const cpu = st.latest_cpu;
+  if (cpu) {
+    document.getElementById('vCpu').textContent = cpu.cpu_util_pct !== undefined ? `${cpu.cpu_util_pct}%` : '—';
+    const coresStr = cpu.cpu_cores ? ` / ${cpu.cpu_cores}c` : '';
+    document.getElementById('vCpuSub').textContent = cpu.cpu_load_1m !== undefined ? `load ${cpu.cpu_load_1m}${coresStr}` : '—';
+  }
 
   document.getElementById('vFrames').textContent = lat ? (lat.total_physics_frames||0).toLocaleString() : '0';
   document.getElementById('vDevice').textContent = lat ? `${lat.device} · ${Math.round(lat.physics_fps||0).toLocaleString()} phys FPS` : 'Waiting for training';
@@ -346,7 +416,7 @@ async function refreshOverview() {
     document.getElementById('vGodotPBSub').textContent = g.completed ? 'VERIFIED CLEAR' : g.checkpoint;
   }
 
-  const evalRows = met.filter(r => r.val_overall_win_rate !== undefined);
+  const evalRows = dedupeByUpdate(met.filter(r => r.val_overall_win_rate !== undefined));
   if (evalRows.length) {
     const lastE = evalRows[evalRows.length - 1];
     document.getElementById('vValWR').textContent = `${(lastE.val_overall_win_rate*100).toFixed(1)}%`;
@@ -389,20 +459,23 @@ async function refreshOverview() {
 
   drawLineChart('offChart', [
     {color:'#38bdf8', pts: evalRows.map(r => [r.update, r.sim_official_progress_pct||0])},
-    {color:'#22c55e', pts: evs.map(e => [e.update||0, e.progress_pct||0])},
+    {color:'#22c55e', pts: [...evs].sort((a,b) => (a.update||0) - (b.update||0)).map(e => [e.update||0, e.progress_pct||0])},
   ], 100, '%');
 
-  const memRows = met.filter(r => r.gpu_vram_alloc_gb !== undefined || r.sys_ram_used_gb !== undefined || r.sys_ram_rss_gb !== undefined);
-  const maxMem = Math.max(4, ...memRows.map(r => Math.max(Number(r.gpu_vram_alloc_gb||0), Number(r.sys_ram_used_gb||r.sys_ram_rss_gb||0))));
-  drawLineChart('memChart', [
-    {color:'#38bdf8', pts: memRows.filter(r => r.gpu_vram_alloc_gb !== undefined).map(r => [r.update, Number(r.gpu_vram_alloc_gb||0)])},
-    {color:'#22c55e', pts: memRows.map(r => [r.update, Number(r.sys_ram_used_gb ?? r.sys_ram_rss_gb ?? 0)])},
-  ], maxMem * 1.15, 'G');
+  const fpsSeries = buildChronoSeries(met, r => Number(r.physics_fps||0));
+  const maxFps = Math.max(1000, ...fpsSeries.pts.map(p => p[1]));
+  drawLineChart('fpsChart', [{color:'#38bdf8', pts: fpsSeries.pts}], maxFps * 1.1, '', {minX:0, maxX:fpsSeries.maxX, breaks:fpsSeries.breaks, labels:fpsSeries.labels, dots:false});
 
-  const maxFps = Math.max(1000, ...met.map(r => Number(r.physics_fps||0)));
-  drawLineChart('fpsChart', [
-    {color:'#38bdf8', pts: met.map(r => [r.update, Number(r.physics_fps||0)])},
-  ], maxFps * 1.1, '');
+  const memVram = buildChronoSeries(met, r => r.gpu_vram_alloc_gb !== undefined ? Number(r.gpu_vram_alloc_gb) : null);
+  const memRam = buildChronoSeries(met, r => (r.sys_ram_used_gb !== undefined || r.sys_ram_rss_gb !== undefined) ? Number(r.sys_ram_used_gb ?? r.sys_ram_rss_gb) : null);
+  const maxMem = Math.max(4, ...memVram.pts.map(p => p[1]), ...memRam.pts.map(p => p[1]));
+  drawLineChart('memChart', [
+    {color:'#38bdf8', pts: memVram.pts},
+    {color:'#22c55e', pts: memRam.pts},
+  ], maxMem * 1.15, 'G', {minX:0, maxX:fpsSeries.maxX, breaks:fpsSeries.breaks, labels:fpsSeries.labels, dots:false});
+
+  const cpuSeries = buildChronoSeries(met, r => r.cpu_util_pct !== undefined ? Number(r.cpu_util_pct) : null);
+  drawLineChart('cpuChart', [{color:'#facc15', pts: cpuSeries.pts}], 100, '%', {minX:0, maxX:fpsSeries.maxX, breaks:fpsSeries.breaks, labels:fpsSeries.labels, dots:false});
 }
 
 function connectInfinite(onOpenReset=false) {

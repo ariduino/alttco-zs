@@ -26,24 +26,26 @@ class PreflightError(RuntimeError):
 
 
 def select_cuda_hparams(vram_gb: float, gpu_name: str = "") -> dict[str, Any]:
-    """Select VRAM-safe v3 rollout/minibatch/procgen settings maximizing Colab GPU + High-RAM."""
+    """Select VRAM-safe v4 rollout/minibatch/procgen settings maximizing Colab GPU + High-RAM."""
     if vram_gb >= 35.0:
         return {
             "gpu_name": gpu_name,
             "vram_gb": round(float(vram_gb), 1),
             "num_envs": 8192,
             "max_frames_per_mb": 32768,
+            "ppo_epochs": 1,
             "compile_mode": "default",
             "procgen_workers": 4,
             "eval_every": 20,
         }
     if vram_gb >= 20.0:
-        # L4 22.5 GB High-RAM: saturate ~13-16 GB VRAM + 4 vCPUs + RAM tower cache
+        # L4 22.5 GB High-RAM: saturate Tensor Cores with ppo_epochs=1, channels_last, fused Adam
         return {
             "gpu_name": gpu_name,
             "vram_gb": round(float(vram_gb), 1),
             "num_envs": 4096,
             "max_frames_per_mb": 16384,
+            "ppo_epochs": 1,
             "compile_mode": "default",
             "procgen_workers": 4,
             "eval_every": 20,
@@ -53,6 +55,7 @@ def select_cuda_hparams(vram_gb: float, gpu_name: str = "") -> dict[str, Any]:
         "vram_gb": round(float(vram_gb), 1),
         "num_envs": 2048,
         "max_frames_per_mb": 8192,
+        "ppo_epochs": 2,
         "compile_mode": "default",
         "procgen_workers": 2,
         "eval_every": 30,
@@ -62,6 +65,7 @@ def select_cuda_hparams(vram_gb: float, gpu_name: str = "") -> dict[str, Any]:
 def run_colab_session(
     minutes: float = 60.0,
     eval_every: int | None = None,
+    ppo_epochs: int | None = None,
     sync_every: int = 20,
     sync_interval_minutes: float = 10.0,
     require_push_access: bool = True,
@@ -75,7 +79,7 @@ def run_colab_session(
     status_path: Path = STATUS_PATH,
     repo_root: Path = PROJECT_ROOT,
 ) -> dict[str, Any]:
-    """Run a self-contained v3 training session with pull, preflight, live status, and final sync."""
+    """Run a self-contained v4 training session with pull, preflight, 30s live status+metrics, and final sync."""
     if device == "cuda":
         assert torch.cuda.is_available(), "Enable a GPU runtime (T4 / L4 / A100) in Colab!"
         gpu_name = torch.cuda.get_device_name(0)
@@ -87,6 +91,7 @@ def run_colab_session(
             "vram_gb": 0.0,
             "num_envs": 128,
             "max_frames_per_mb": 4096,
+            "ppo_epochs": 2,
             "compile_mode": "",
             "procgen_workers": 0,
             "eval_every": 20,
@@ -97,10 +102,12 @@ def run_colab_session(
     use_compile = str(compile_mode if compile_mode is not None else hparams["compile_mode"])
     use_workers = int(procgen_workers if procgen_workers is not None else hparams["procgen_workers"])
     use_eval_every = int(eval_every if eval_every is not None else hparams["eval_every"])
+    use_ppo_epochs = int(ppo_epochs if ppo_epochs is not None else hparams["ppo_epochs"])
     hparams.update(
         {
             "num_envs": use_num_envs,
             "max_frames_per_mb": use_max_mb,
+            "ppo_epochs": use_ppo_epochs,
             "compile_mode": use_compile,
             "procgen_workers": use_workers,
             "eval_every": use_eval_every,
@@ -109,7 +116,7 @@ def run_colab_session(
 
     print(
         f"Hardware: {hparams['gpu_name']} ({hparams['vram_gb']:.1f} GB VRAM) -> "
-        f"NUM_ENVS={use_num_envs}, MAX_FRAMES_MB={use_max_mb}, "
+        f"NUM_ENVS={use_num_envs}, MAX_FRAMES_MB={use_max_mb}, ppo_epochs={use_ppo_epochs}, "
         f"compile={use_compile or 'off'}, procgen_workers={use_workers}",
         flush=True,
     )
@@ -139,7 +146,7 @@ def run_colab_session(
 
     expected_end_ts = time.time() + minutes * 60.0
     hb_cb = (
-        (lambda payload: push_status_heartbeat(payload, repo_root=repo_root))
+        (lambda payload: push_status_heartbeat(payload, repo_root=repo_root, metrics_path=metrics_path))
         if has_token
         else None
     )
@@ -149,12 +156,12 @@ def run_colab_session(
         gpu_name=str(hparams["gpu_name"]),
         expected_end_ts=expected_end_ts,
         heartbeat_callback=hb_cb,
-        heartbeat_interval_s=60.0,
+        heartbeat_interval_s=30.0,
     )
     tracker.set_state(
         "starting",
         "Starting",
-        detail=f"Launching v3 ({use_num_envs} envs, {use_workers} procgen workers)",
+        detail=f"Launching v4 ({use_num_envs} envs, ep={use_ppo_epochs}, {use_workers} workers)",
         force_heartbeat=True,
     )
 
@@ -164,6 +171,8 @@ def run_colab_session(
         num_envs=use_num_envs,
         rollout_len=64,
         max_frames_per_mb=use_max_mb,
+        ppo_epochs=use_ppo_epochs,
+        channels_last=True,
         total_updates=10000,
         max_duration_seconds=minutes * 60.0,
         eval_every=use_eval_every,

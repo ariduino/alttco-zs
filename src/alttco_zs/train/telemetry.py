@@ -111,6 +111,56 @@ def collect_memory_stats(device: torch.device | str = "cpu") -> dict[str, float]
     return out
 
 
+def _read_linux_cpu_counters() -> tuple[int, int] | None:
+    stat_f = Path("/proc/stat")
+    if not stat_f.exists():
+        return None
+    try:
+        first = stat_f.read_text(encoding="utf-8").splitlines()[0].split()
+        if not first or first[0] != "cpu" or len(first) < 5:
+            return None
+        vals = [int(x) for x in first[1:9]]
+        idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
+        total = sum(vals)
+        return total - idle, total
+    except Exception:
+        return None
+
+
+class CpuMonitor:
+    """Zero-dependency VM-wide CPU utilization monitor (/proc/stat diff on Linux, loadavg fallback on macOS)."""
+
+    def __init__(self) -> None:
+        self._cores = max(1, int(os.cpu_count() or 1))
+        self._prev = _read_linux_cpu_counters()
+
+    def sample(self) -> dict[str, float | int]:
+        try:
+            load1 = float(os.getloadavg()[0])
+        except Exception:
+            load1 = 0.0
+        cur = _read_linux_cpu_counters()
+        if cur is not None and self._prev is not None:
+            d_busy = cur[0] - self._prev[0]
+            d_total = cur[1] - self._prev[1]
+            self._prev = cur
+            pct = (100.0 * d_busy / d_total) if d_total > 0 else (100.0 * load1 / self._cores)
+        else:
+            self._prev = cur
+            pct = 100.0 * load1 / self._cores
+        pct = max(0.0, min(100.0, float(pct)))
+        return {
+            "cpu_util_pct": round(pct, 1),
+            "cpu_load_1m": round(max(0.0, load1), 2),
+            "cpu_cores": self._cores,
+        }
+
+
+def collect_cpu_stats() -> dict[str, float | int]:
+    """One-shot CPU utilization/load helper."""
+    return CpuMonitor().sample()
+
+
 class StatusTracker:
     """Atomic local status.json writer with optional non-blocking remote heartbeat publisher."""
 
@@ -121,7 +171,7 @@ class StatusTracker:
         gpu_name: str = "",
         expected_end_ts: float | None = None,
         heartbeat_callback: Callable[[dict[str, Any]], Any] | None = None,
-        heartbeat_interval_s: float = 60.0,
+        heartbeat_interval_s: float = 30.0,
     ) -> None:
         self.status_path = Path(status_path)
         self.device = str(device)
@@ -130,6 +180,7 @@ class StatusTracker:
         self.expected_end_ts = round(expected_end_ts, 2) if expected_end_ts else None
         self.heartbeat_callback = heartbeat_callback
         self.heartbeat_interval_s = float(heartbeat_interval_s)
+        self._cpu_mon = CpuMonitor()
 
         self._lock = threading.Lock()
         self._state = "idle"
@@ -172,6 +223,7 @@ class StatusTracker:
         progress_pct: float | None = None,
         update: int | None = None,
         mem: dict[str, float] | None = None,
+        cpu: dict[str, float | int] | None = None,
         extra: dict[str, Any] | None = None,
         force_heartbeat: bool = False,
     ) -> dict[str, Any]:
@@ -189,6 +241,7 @@ class StatusTracker:
             "updated_ts": round(now, 2),
             "expected_end_ts": self.expected_end_ts,
             "mem": mem if mem is not None else collect_memory_stats(self.device),
+            "cpu": cpu if cpu is not None else self._cpu_mon.sample(),
         }
         if extra:
             payload.update(extra)

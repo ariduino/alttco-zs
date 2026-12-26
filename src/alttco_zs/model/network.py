@@ -91,8 +91,14 @@ class IMPALAGRUActorCritic(nn.Module):
         self.gru = nn.GRU(input_size=gru_hidden, hidden_size=gru_hidden, batch_first=False)
         self.actor = nn.Linear(gru_hidden, num_actions)
         self.critic = nn.Linear(gru_hidden, 1)
+        self._channels_last = False
 
         self._init_weights()
+
+    def enable_channels_last(self, enabled: bool = True) -> None:
+        self._channels_last = bool(enabled)
+        fmt = torch.channels_last if self._channels_last else torch.contiguous_format
+        self.cnn.to(memory_format=fmt)  # type: ignore[call-overload]
 
     def _init_weights(self) -> None:
         for m in self.modules():
@@ -112,6 +118,8 @@ class IMPALAGRUActorCritic(nn.Module):
         conv_dtype = self.cnn[0].conv.weight.dtype
         if not torch.is_autocast_enabled() and spatial.dtype != conv_dtype:
             spatial = spatial.to(conv_dtype)
+        if self._channels_last and spatial.ndim == 4:
+            spatial = spatial.to(memory_format=torch.channels_last)
         z_sp = self.cnn(spatial).reshape(spatial.shape[0], -1)
         z_sp = self.cnn_proj(z_sp)
         z_pr = self.prop_mlp(prop)
@@ -224,14 +232,17 @@ class IMPALAGRUActorCritic(nn.Module):
                 r_sz = int(reset_idx.numel())
                 r_feats = feats[:, reset_idx]
                 r_dones = dones_prev_seq[:, reset_idx]
-                h_r = h0[:, reset_idx].contiguous()
-                outs_r: list[torch.Tensor] = []
-                for t in range(t_len):
-                    keep_r = (1.0 - r_dones[t]).reshape(1, r_sz, 1)
-                    h_r = h_r * keep_r
-                    out_t, h_r = self.gru(r_feats[t : t + 1], h_r)
-                    outs_r.append(out_t)
-                reset_out = torch.cat(outs_r, dim=0)
+                r_reset_ts = torch.nonzero((r_dones[1:] > 0.5).any(dim=1), as_tuple=False).reshape(-1).tolist()
+                cuts = [0] + [t + 1 for t in r_reset_ts] + [t_len]
+                h_r = h0_eff[:, reset_idx].contiguous()
+                segs: list[torch.Tensor] = []
+                for s0, s1 in zip(cuts[:-1], cuts[1:]):
+                    if s0 > 0:
+                        keep_r = (1.0 - r_dones[s0]).reshape(1, r_sz, 1)
+                        h_r = (h_r * keep_r).contiguous()
+                    out_seg, h_r = self.gru(r_feats[s0:s1], h_r)
+                    segs.append(out_seg)
+                reset_out = torch.cat(segs, dim=0)
 
             out_dtype = clean_out.dtype if clean_out is not None else reset_out.dtype  # type: ignore[union-attr]
             seq_out = torch.empty((t_len, b_sz, self.gru_hidden), dtype=out_dtype, device=feats.device)

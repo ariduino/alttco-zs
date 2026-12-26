@@ -256,13 +256,13 @@ def test_verify_push_access_dry_run_preserves_remote_branch(tmp_path: Path):
 
 def test_colab_runner_select_hparams():
     t4 = select_cuda_hparams(15.0, "Tesla T4")
-    assert t4["num_envs"] == 2048 and t4["max_frames_per_mb"] == 8192 and t4["procgen_workers"] == 2
+    assert t4["num_envs"] == 2048 and t4["max_frames_per_mb"] == 8192 and t4["procgen_workers"] == 2 and t4["ppo_epochs"] == 2
 
     l4 = select_cuda_hparams(22.0, "NVIDIA L4")
-    assert l4["num_envs"] == 4096 and l4["max_frames_per_mb"] == 16384 and l4["procgen_workers"] == 4
+    assert l4["num_envs"] == 4096 and l4["max_frames_per_mb"] == 16384 and l4["procgen_workers"] == 4 and l4["ppo_epochs"] == 1
 
     a100 = select_cuda_hparams(40.0, "NVIDIA A100")
-    assert a100["num_envs"] == 8192 and a100["max_frames_per_mb"] == 32768 and a100["procgen_workers"] == 4
+    assert a100["num_envs"] == 8192 and a100["max_frames_per_mb"] == 32768 and a100["procgen_workers"] == 4 and a100["ppo_epochs"] == 1
 
 
 def test_colab_runner_preflight_error_aborts_before_training(tmp_path: Path, monkeypatch):

@@ -189,11 +189,21 @@
     <div class="sub" id="mRam">RAM: —</div>
   </div>
   <div class="card">
+    <div class="label">CPU Usage</div>
+    <div class="value" id="mCpu">—</div>
+    <div class="sub" id="mCpuSub">—</div>
+  </div>
+  <div class="card">
     <div class="label">Last Checked</div>
     <div class="value" id="mChk" style="font-size:16px;">—</div>
     <div class="sub" id="mErr">OK</div>
   </div>
 </section>
+
+<div class="card chart-card">
+  <div class="label">CPU Utilization % (incl. procgen workers)</div>
+  <canvas id="cCpu" class="chart" width="420" height="170"></canvas>
+</div>
 
 <div class="card chart-card">
   <div class="label">Memory Usage (VRAM blue · RAM green, GB)</div>
@@ -237,20 +247,48 @@ function fmtAge(tsSec) {
   return `${(diff / 3600).toFixed(1)}h ago`;
 }
 
-function drawChart(id, series, yMax, suffix) {
+function dedupeByUpdate(rows) {
+  const map = new Map();
+  for (const r of rows) {
+    if (r && r.update !== undefined) map.set(Number(r.update), r);
+  }
+  return Array.from(map.values()).sort((a, b) => Number(a.update) - Number(b.update));
+}
+
+function buildChronoSeries(rows, fn) {
+  const pts = [], breaks = [];
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    if (i > 0) {
+      const p = rows[i - 1];
+      if (Number(r.update || 0) <= Number(p.update || 0) || (r.run_id && p.run_id && r.run_id !== p.run_id)) {
+        breaks.push(i);
+      }
+    }
+    const v = fn(r);
+    if (v !== null && v !== undefined && Number.isFinite(v)) pts.push([i, v]);
+  }
+  const labels = rows.length
+    ? [`u${rows[0].update}`, `u${rows[Math.floor((rows.length - 1) / 2)].update}`, `u${rows[rows.length - 1].update}`]
+    : [];
+  return {pts, breaks, maxX: Math.max(1, rows.length - 1), labels};
+}
+
+function drawChart(id, series, yMax, suffix, opts={}) {
   const c = document.getElementById(id);
   const ctx = c.getContext('2d');
-  const W = c.width, H = c.height, pad = 34;
+  const W = c.width, H = c.height, pad = 34, bot = 24;
   ctx.clearRect(0, 0, W, H);
   ctx.fillStyle = '#0e1422';
   ctx.fillRect(0, 0, W, H);
   ctx.strokeStyle = '#222d44';
   ctx.lineWidth = 1;
   for (let i = 0; i <= 4; i++) {
-    const y = pad + (H - 2 * pad) * (i / 4);
+    const y = 12 + (H - 12 - bot) * (i / 4);
     ctx.beginPath(); ctx.moveTo(pad, y); ctx.lineTo(W - 8, y); ctx.stroke();
     ctx.fillStyle = '#64748b'; ctx.font = '10px sans-serif';
-    const lbl = yMax >= 1000 ? `${Math.round((yMax * (1 - i / 4)) / 1000)}k` : `${Math.round(yMax * (1 - i / 4))}${suffix}`;
+    const val = yMax * (1 - i / 4);
+    const lbl = (yMax >= 1000 && !suffix) ? `${Math.round(val / 1000)}k` : `${Math.round(val)}${suffix}`;
     ctx.fillText(lbl, 4, y + 3);
   }
   const hasAny = series.some(s => s.pts.length > 0);
@@ -259,27 +297,51 @@ function drawChart(id, series, yMax, suffix) {
     ctx.fillText('Waiting for points...', W / 2 - 50, H / 2);
     return;
   }
-  let minX = Infinity, maxX = -Infinity;
-  series.forEach(s => s.pts.forEach(p => { if (p[0] < minX) minX = p[0]; if (p[0] > maxX) maxX = p[0]; }));
+  let minX = opts.minX !== undefined ? opts.minX : Infinity;
+  let maxX = opts.maxX !== undefined ? opts.maxX : -Infinity;
+  series.forEach(s => s.pts.forEach(p => { if (opts.minX === undefined && p[0] < minX) minX = p[0]; if (opts.maxX === undefined && p[0] > maxX) maxX = p[0]; }));
   const spanX = Math.max(1, maxX - minX);
+  const xOf = (vx) => pad + (W - pad - 10) * ((vx - minX) / spanX);
+  const yOf = (vy) => H - bot - (H - 12 - bot) * Math.min(1, Math.max(0, vy / Math.max(1e-6, yMax)));
+
+  if (opts.breaks && opts.breaks.length) {
+    ctx.save();
+    ctx.strokeStyle = 'rgba(148,163,184,0.35)';
+    ctx.setLineDash([3, 3]);
+    for (const bx of opts.breaks) {
+      const x = xOf(bx);
+      ctx.beginPath(); ctx.moveTo(x, 12); ctx.lineTo(x, H - bot); ctx.stroke();
+    }
+    ctx.restore();
+  }
+
   series.forEach(s => {
     if (!s.pts.length) return;
     ctx.strokeStyle = s.color;
     ctx.lineWidth = 2;
     ctx.beginPath();
+    let prevX = -Infinity;
     s.pts.forEach((p, idx) => {
-      const x = pad + (W - pad - 10) * ((p[0] - minX) / spanX);
-      const y = H - pad - (H - 2 * pad) * Math.min(1, Math.max(0, p[1] / Math.max(1e-6, yMax)));
-      if (idx === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      const x = xOf(p[0]), y = yOf(p[1]);
+      if (idx === 0 || x < prevX) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      prevX = x;
     });
     ctx.stroke();
   });
+
+  const xLabels = opts.labels || [`u${Math.round(minX)}`, `u${Math.round((minX + maxX) / 2)}`, `u${Math.round(maxX)}`];
+  if (xLabels.length === 3) {
+    ctx.fillStyle = '#64748b'; ctx.font = '10px sans-serif';
+    ctx.fillText(xLabels[0], pad, H - 7);
+    ctx.fillText(xLabels[1], pad + (W - pad - 10) * 0.5 - 12, H - 7);
+    ctx.fillText(xLabels[2], W - 40, H - 7);
+  }
 }
 
-async function refreshData() {
+async function refreshData(fresh=false) {
   try {
     const [stRes, mRes, eRes] = await Promise.all([
-      fetch('/api/status', {cache: 'no-store'}),
+      fetch(fresh ? '/api/status?fresh=1' : '/api/status', {cache: 'no-store'}),
       fetch('/api/metrics?limit=500', {cache: 'no-store'}),
       fetch('/api/evals?limit=100', {cache: 'no-store'})
     ]);
@@ -329,6 +391,12 @@ async function refreshData() {
         ? (mem.sys_ram_total_gb ? `RAM ${rUsed}/${mem.sys_ram_total_gb}G` : `RAM ${rUsed}G`)
         : 'RAM —';
     }
+    const cpu = st.latest_cpu;
+    if (cpu) {
+      document.getElementById('mCpu').textContent = cpu.cpu_util_pct !== undefined ? `${cpu.cpu_util_pct}%` : '—';
+      const coresStr = cpu.cpu_cores ? ` / ${cpu.cpu_cores}c` : '';
+      document.getElementById('mCpuSub').textContent = cpu.cpu_load_1m !== undefined ? `load ${cpu.cpu_load_1m}${coresStr}` : '—';
+    }
     const chkTs = st.eval_state && st.eval_state.last_checked_ts;
     const syncErr = st.eval_state && st.eval_state.last_sync_error;
     document.getElementById('mChk').textContent = chkTs ? fmtAge(chkTs) : '—';
@@ -345,7 +413,7 @@ async function refreshData() {
       document.getElementById('mGodotSub').textContent = g.completed ? 'VERIFIED CLEAR' : String(g.checkpoint || 'verified');
     }
 
-    const evalRows = met.filter(r => r.val_overall_win_rate !== undefined);
+    const evalRows = dedupeByUpdate(met.filter(r => r.val_overall_win_rate !== undefined));
     if (evalRows.length) {
       const lastE = evalRows[evalRows.length - 1];
       document.getElementById('mValWr').textContent = `${(lastE.val_overall_win_rate * 100).toFixed(1)}%`;
@@ -379,17 +447,20 @@ async function refreshData() {
       {color: '#f97316', pts: evalRows.map(r => [r.update, (r.val_tier_win_rates && r.val_tier_win_rates['4'] || 0) * 100])}
     ], 100, '%');
 
-    const maxFps = Math.max(1000, ...met.map(r => Number(r.physics_fps || 0)));
-    drawChart('cFps', [
-      {color: '#38bdf8', pts: met.map(r => [r.update, Number(r.physics_fps || 0)])}
-    ], maxFps * 1.1, '');
+    const fpsSeries = buildChronoSeries(met, r => Number(r.physics_fps || 0));
+    const maxFps = Math.max(1000, ...fpsSeries.pts.map(p => p[1]));
+    drawChart('cFps', [{color: '#38bdf8', pts: fpsSeries.pts}], maxFps * 1.1, '', {minX: 0, maxX: fpsSeries.maxX, breaks: fpsSeries.breaks, labels: fpsSeries.labels});
 
-    const memRows = met.filter(r => r.gpu_vram_alloc_gb !== undefined || r.sys_ram_used_gb !== undefined || r.sys_ram_rss_gb !== undefined);
-    const maxMem = Math.max(4, ...memRows.map(r => Math.max(Number(r.gpu_vram_alloc_gb || 0), Number(r.sys_ram_used_gb || r.sys_ram_rss_gb || 0))));
+    const memVram = buildChronoSeries(met, r => r.gpu_vram_alloc_gb !== undefined ? Number(r.gpu_vram_alloc_gb) : null);
+    const memRam = buildChronoSeries(met, r => (r.sys_ram_used_gb !== undefined || r.sys_ram_rss_gb !== undefined) ? Number(r.sys_ram_used_gb ?? r.sys_ram_rss_gb) : null);
+    const maxMem = Math.max(4, ...memVram.pts.map(p => p[1]), ...memRam.pts.map(p => p[1]));
     drawChart('cMem', [
-      {color: '#38bdf8', pts: memRows.filter(r => r.gpu_vram_alloc_gb !== undefined).map(r => [r.update, Number(r.gpu_vram_alloc_gb || 0)])},
-      {color: '#22c55e', pts: memRows.map(r => [r.update, Number(r.sys_ram_used_gb ?? r.sys_ram_rss_gb ?? 0)])}
-    ], maxMem * 1.15, 'G');
+      {color: '#38bdf8', pts: memVram.pts},
+      {color: '#22c55e', pts: memRam.pts}
+    ], maxMem * 1.15, 'G', {minX: 0, maxX: fpsSeries.maxX, breaks: fpsSeries.breaks, labels: fpsSeries.labels});
+
+    const cpuSeries = buildChronoSeries(met, r => r.cpu_util_pct !== undefined ? Number(r.cpu_util_pct) : null);
+    drawChart('cCpu', [{color: '#facc15', pts: cpuSeries.pts}], 100, '%', {minX: 0, maxX: fpsSeries.maxX, breaks: fpsSeries.breaks, labels: fpsSeries.labels});
   } catch (err) {
     document.getElementById('statusDot').className = 'dot offline';
     document.getElementById('freshTxt').textContent = 'Connection error';
@@ -399,7 +470,7 @@ async function refreshData() {
 function manualRefresh() {
   countdown = REFRESH_SECONDS;
   document.getElementById('cdTxt').textContent = String(countdown);
-  refreshData();
+  refreshData(true);
 }
 
 refreshData();

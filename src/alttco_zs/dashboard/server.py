@@ -27,6 +27,7 @@ from ..config import (
     ensure_dirs,
 )
 from ..eval.github_sync import (
+    STATUS_BRANCH,
     SYNC_BRANCH,
     get_remote_branch_sha,
     has_git_remote,
@@ -108,13 +109,15 @@ _EVAL_STATE: dict[str, Any] = {
     "last_sync": None,
     "last_checked_ts": None,
     "last_sync_error": None,
+    "last_status_sha": None,
     "last_synced_sha": None,
     "last_seen_best_sim_score": -1.0,
     "auto_sync_enabled": has_git_remote(),
     "auto_watch_enabled": False,
 }
 _WATCHER_THREAD: threading.Thread | None = None
-_WATCH_INTERVAL_S = 45.0
+_WATCH_INTERVAL_S = 25.0
+_FRESH_COOLDOWN_S = 15.0
 _STATUS_STALE_S = 600.0
 
 
@@ -201,32 +204,37 @@ def _sync_and_check_pb(sha_hint: str | None = None) -> dict[str, Any]:
     return res
 
 
+def _poll_remote_once(force_sync_check: bool = True) -> None:
+    with _STATE_LOCK:
+        prev_status_sha = _EVAL_STATE.get("last_status_sha")
+        prev_sync_sha = _EVAL_STATE.get("last_synced_sha")
+        _EVAL_STATE["last_checked_ts"] = round(time.time(), 2)
+    try:
+        st_sha = get_remote_branch_sha(STATUS_BRANCH)
+        if st_sha and st_sha != prev_status_sha:
+            hb = pull_status_heartbeat(metrics_path=METRICS_PATH)
+            with _STATE_LOCK:
+                if hb.get("ok"):
+                    _EVAL_STATE["last_status_sha"] = st_sha
+                    _EVAL_STATE["last_sync_error"] = None
+                elif hb.get("error") not in (None, "No runs-status branch yet"):
+                    _EVAL_STATE["last_sync_error"] = hb.get("error")
+        if force_sync_check:
+            sha = get_remote_branch_sha(SYNC_BRANCH)
+            if sha and sha != prev_sync_sha:
+                _sync_and_check_pb(sha_hint=sha)
+    except Exception as exc:
+        with _STATE_LOCK:
+            _EVAL_STATE["last_sync_error"] = str(exc)[:180]
+
+
 def _auto_watcher_loop() -> None:
     while True:
         time.sleep(_WATCH_INTERVAL_S)
         with _STATE_LOCK:
             enabled = bool(_EVAL_STATE["auto_sync_enabled"] or _EVAL_STATE["auto_watch_enabled"])
-            prev_sha = _EVAL_STATE.get("last_synced_sha")
-        if not (enabled and has_git_remote()):
-            continue
-        now = round(time.time(), 2)
-        with _STATE_LOCK:
-            _EVAL_STATE["last_checked_ts"] = now
-        try:
-            hb = pull_status_heartbeat()
-            if not hb.get("ok") and hb.get("error") not in (None, "No runs-status branch yet"):
-                with _STATE_LOCK:
-                    _EVAL_STATE["last_sync_error"] = hb.get("error")
-            sha = get_remote_branch_sha(SYNC_BRANCH)
-            if sha and sha != prev_sha:
-                _sync_and_check_pb(sha_hint=sha)
-            else:
-                with _STATE_LOCK:
-                    if _EVAL_STATE.get("last_sync_error") and hb.get("ok"):
-                        _EVAL_STATE["last_sync_error"] = None
-        except Exception as exc:
-            with _STATE_LOCK:
-                _EVAL_STATE["last_sync_error"] = str(exc)[:180]
+        if enabled and has_git_remote():
+            _poll_remote_once(force_sync_check=True)
 
 
 def _ensure_watcher_started() -> None:
@@ -493,8 +501,14 @@ def monitor_index() -> HTMLResponse:
 
 
 @app.get("/api/status")
-def api_status() -> JSONResponse:
+def api_status(fresh: bool = Query(default=False)) -> JSONResponse:
     ensure_dirs()
+    if fresh and has_git_remote():
+        with _STATE_LOCK:
+            last_chk = float(_EVAL_STATE.get("last_checked_ts") or 0.0)
+        if (time.time() - last_chk) >= _FRESH_COOLDOWN_S:
+            _poll_remote_once(force_sync_check=False)
+
     metrics = _read_jsonl(METRICS_PATH, limit=1000)
     evals = _read_jsonl(EVALS_HISTORY_PATH, limit=200)
     latest = metrics[-1] if metrics else None
@@ -534,6 +548,12 @@ def api_status() -> JSONResponse:
         if present:
             latest_mem = present
 
+    latest_cpu = None
+    if proc_status.get("cpu"):
+        latest_cpu = proc_status["cpu"]
+    elif latest and ("cpu_util_pct" in latest or "cpu_load_1m" in latest):
+        latest_cpu = {k: latest[k] for k in ("cpu_util_pct", "cpu_load_1m", "cpu_cores") if k in latest}
+
     return JSONResponse(
         {
             "ok": True,
@@ -546,6 +566,7 @@ def api_status() -> JSONResponse:
             "checkpoints": ckpts,
             "latest_metric": latest,
             "latest_mem": latest_mem,
+            "latest_cpu": latest_cpu,
             "process_status": proc_status,
             "best_sim_official": best_sim,
             "best_sim_score": sim_score,

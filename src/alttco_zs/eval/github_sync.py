@@ -125,9 +125,10 @@ def pull_runs_sync(
 def pull_status_heartbeat(
     repo_root: Path = PROJECT_ROOT,
     status_path: Path = REMOTE_STATUS_PATH,
+    metrics_path: Path | None = None,
     remote: str = "origin",
 ) -> dict[str, Any]:
-    """Fetch lightweight <1 KB runs-status/status.json heartbeat without touching checkpoints."""
+    """Fetch lightweight runs-status/status.json (+ optional metrics.jsonl) without touching .pt checkpoints."""
     if not has_git_remote(repo_root, remote):
         return {"ok": False, "error": f"No git remote '{remote}' configured"}
     fetch = _run_git(
@@ -145,11 +146,21 @@ def pull_status_heartbeat(
     if show.returncode != 0:
         return {"ok": False, "error": f"No status.json on {STATUS_BRANCH}"}
     _atomic_write_bytes(status_path, show.stdout)
+    metrics_updated = False
+    if metrics_path is not None:
+        m_show = subprocess.run(
+            ["git", "show", f"{remote}/{STATUS_BRANCH}:metrics.jsonl"],
+            cwd=str(repo_root),
+            capture_output=True,
+        )
+        if m_show.returncode == 0 and m_show.stdout:
+            _atomic_write_bytes(metrics_path, m_show.stdout)
+            metrics_updated = True
     try:
         data = json.loads(show.stdout.decode("utf-8"))
     except Exception as e:
         return {"ok": False, "error": f"Invalid status.json: {e}"}
-    return {"ok": True, "status": data}
+    return {"ok": True, "status": data, "metrics_updated": metrics_updated}
 
 
 def _prepare_push_url(repo_root: Path, remote: str, token_env: str) -> tuple[str, str, str | None]:
@@ -201,8 +212,9 @@ def push_status_heartbeat(
     remote: str = "origin",
     token_env: str = "GH_TOKEN",
     repo_root: Path = PROJECT_ROOT,
+    metrics_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Squash-publish tiny <1 KB status.json heartbeat onto orphan runs-status branch (<0.5s)."""
+    """Squash-publish tiny status.json (+ optional ~50 KB metrics.jsonl) onto orphan runs-status branch (<0.5s)."""
     if not has_git_remote(repo_root, remote):
         return {"ok": False, "error": f"No git remote '{remote}' configured"}
 
@@ -216,13 +228,17 @@ def push_status_heartbeat(
         _run_git(["config", "user.name", "alttco-zs-bot"], cwd=stage)
         _run_git(["config", "user.email", "noreply@alttco-zs.local"], cwd=stage)
         (stage / "status.json").write_text(json.dumps(status_data, indent=2), encoding="utf-8")
-        _run_git(["add", "status.json"], cwd=stage)
+        files = ["status.json"]
+        if metrics_path is not None and Path(metrics_path).exists():
+            shutil.copy2(metrics_path, stage / "metrics.jsonl")
+            files.append("metrics.jsonl")
+        _run_git(["add", *files], cwd=stage)
         _run_git(["commit", "-m", f"status: {status_data.get('state', '?')}"], cwd=stage)
         res = _run_git(["push", "--force", push_url, f"{STATUS_BRANCH}:{STATUS_BRANCH}"], cwd=stage, check=False)
         if res.returncode != 0:
             return {"ok": False, "error": f"Status push failed: {_redact_secrets(res.stderr.strip(), token)}"}
 
-    return {"ok": True, "branch": STATUS_BRANCH, "state": status_data.get("state")}
+    return {"ok": True, "branch": STATUS_BRANCH, "state": status_data.get("state"), "files": files}
 
 
 def push_runs_sync(
