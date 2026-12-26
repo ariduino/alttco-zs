@@ -132,6 +132,7 @@ Matches the proven LAN read-only monitor pattern used in `ALTTCO TAS` while rema
 
 - [x] Review results & curves from the live 1-hour v1 L4 session (ran `upd 128 → 281`, val prog `4.2% → 11.9%`, official in-sim `2.0% → 3.6%`, ep return `0.73 → 4.47`; caught `GH_TOKEN` missing `Contents: Write`, ~200s eval overhead, and thundering-herd timeout cliffs dropping `12,750 → 2,584 phys FPS`).
 - [x] Add v2 post-run safeguards: staggered initial timeouts + `±15%` jitter (`ppo.py`), `eval_dt_s` metric logging, and non-destructive `verify_push_access()` `--dry-run` preflight check in Colab Cell 3 (`github_sync.py`, `colab_train.ipynb`, `eval_every=40`).
+- [x] Add zero-maintenance 2-cell Colab launcher (`src/alttco_zs/colab_runner.py`, `alttco-zs colab-run`, permanent 2-cell `notebooks/colab_train.ipynb` keeping VM alive on `PreflightError`).
 - [x] Reconcile `origin/main` commit `b1e37d3` (`Created using Colab`) cleanly with local `dcbb99f` (`sys.path` fix) before pushing v2 code.
 - [x] Implement 2.1 (vectorized `chunk_ys` GPU milestone reward — zero CPU sync).
 - [x] Implement 2.2 (async background level producer queue).

@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import json
 import math
 import subprocess
 from pathlib import Path
 import time
 
+import pytest
 import torch
+
+from alttco_zs.colab_runner import PreflightError, run_colab_session, select_cuda_hparams
 
 from alttco_zs.config import OFFICIAL_LEVEL_PATH, VAL_SUITE_PATH
 from alttco_zs.eval.github_sync import verify_push_access
@@ -248,3 +252,45 @@ def test_verify_push_access_dry_run_preserves_remote_branch(tmp_path: Path):
     g(["remote", "set-url", "origin", str(tmp_path / "missing.git")], repo)
     bad = verify_push_access(repo_root=repo, remote="origin")
     assert bad["ok"] is False
+
+
+def test_colab_runner_select_hparams():
+    t4 = select_cuda_hparams(15.0, "Tesla T4")
+    assert t4["num_envs"] == 1024 and t4["max_frames_per_mb"] == 4096
+
+    l4 = select_cuda_hparams(22.0, "NVIDIA L4")
+    assert l4["num_envs"] == 2048 and l4["max_frames_per_mb"] == 8192
+
+    a100 = select_cuda_hparams(40.0, "NVIDIA A100")
+    assert a100["num_envs"] == 2048 and a100["max_frames_per_mb"] == 8192
+
+
+def test_colab_runner_preflight_error_aborts_before_training(tmp_path: Path, monkeypatch):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=str(repo), check=True, capture_output=True)
+    subprocess.run(
+        ["git", "remote", "add", "origin", str(tmp_path / "missing.git")],
+        cwd=str(repo),
+        check=True,
+        capture_output=True,
+    )
+    monkeypatch.setenv("GH_TOKEN", "dummy-token-for-test")
+    with pytest.raises(PreflightError):
+        run_colab_session(
+            device="cpu",
+            checkpoints_dir=tmp_path / "ckpt",
+            metrics_path=tmp_path / "metrics.jsonl",
+            repo_root=repo,
+        )
+
+
+def test_colab_notebook_is_valid_2_cell_launcher():
+    nb_path = Path(__file__).resolve().parents[1] / "notebooks" / "colab_train.ipynb"
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    code_cells = [c for c in nb["cells"] if c["cell_type"] == "code"]
+    assert len(code_cells) == 2
+    all_src = "\n".join("".join(c["source"]) for c in code_cells)
+    assert "git -C {REPO_DIR} reset --hard origin/main" in all_src
+    assert "run_colab_session" in all_src
+    assert "PreflightError" in all_src

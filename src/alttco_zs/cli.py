@@ -224,6 +224,26 @@ def bench(
         console.print(f"  - {label:12s} (~{cu_per_hr:4.1f} CU/hr): {mf_cu:6.1f} M frames/CU")
 
 
+@app.command("colab-run")
+def cmd_colab_run(
+    minutes: float = 60.0,
+    eval_every: int = 40,
+    sync_every: int = 20,
+    sync_interval_minutes: float = 10.0,
+    device: str = "cuda",
+) -> None:
+    """Run a zero-maintenance v2 Colab training session (GPU sizing, preflight, sync)."""
+    from .colab_runner import run_colab_session
+
+    run_colab_session(
+        minutes=minutes,
+        eval_every=eval_every,
+        sync_every=sync_every,
+        sync_interval_minutes=sync_interval_minutes,
+        device=device,
+    )
+
+
 @app.command()
 def dashboard(host: str = DASHBOARD_HOST, port: int = DASHBOARD_PORT) -> None:
     """Start the standalone monitoring dashboard, phone monitor & Infinite Tower Demo (port 8001)."""
