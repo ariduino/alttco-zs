@@ -1,0 +1,24 @@
+# Environments
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Local derived / mirrored game workspace (never commit ALTTCO assets)
+.work/
+
+# Training outputs & local checkpoints (synced via rolling runs-sync branch)
+checkpoints/
+runs/
+evals/
+*.pt
+*.pth
+*.mp4
+*.avi
+
+# OS & editor
+.DS_Store
+.vscode/
+.idea/
+*.swp
