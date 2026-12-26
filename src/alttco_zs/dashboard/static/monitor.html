@@ -136,6 +136,10 @@
     <div><span id="statusDot" class="dot offline"></span><span id="freshTxt">Loading...</span></div>
     <button class="refresh-btn" type="button" onclick="manualRefresh()">Refresh (<span id="cdTxt">60</span>s)</button>
   </div>
+  <div id="procLine" style="margin-top:8px;font-size:12px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+    <span id="procPill" class="badge">IDLE</span>
+    <span id="procDetail" style="color:var(--muted);">No active process</span>
+  </div>
 </header>
 
 <section class="grid">
@@ -179,7 +183,22 @@
     <div class="value" id="mVf">—</div>
     <div class="sub" id="mSync">Sync: local</div>
   </div>
+  <div class="card">
+    <div class="label">Memory (VRAM)</div>
+    <div class="value" id="mVram">—</div>
+    <div class="sub" id="mRam">RAM: —</div>
+  </div>
+  <div class="card">
+    <div class="label">Last Checked</div>
+    <div class="value" id="mChk" style="font-size:16px;">—</div>
+    <div class="sub" id="mErr">OK</div>
+  </div>
 </section>
+
+<div class="card chart-card">
+  <div class="label">Memory Usage (VRAM blue · RAM green, GB)</div>
+  <canvas id="cMem" class="chart" width="420" height="170"></canvas>
+</div>
 
 <div class="card chart-card">
   <div class="label">Official Progress % (Sim blue · Real Godot green)</div>
@@ -292,6 +311,28 @@ async function refreshData() {
     document.getElementById('mVf').textContent = lat && lat.vf_loss !== undefined ? Number(lat.vf_loss).toFixed(3) : '—';
     const lastSync = st.eval_state && st.eval_state.last_sync;
     document.getElementById('mSync').textContent = lastSync && lastSync.ts ? `Sync ${fmtAge(lastSync.ts)}` : (st.has_git_remote ? 'Sync ready' : 'Local only');
+    const ps = st.process_status || {state:'idle', label:'Idle', detail:'—'};
+    const pColors = {training:'#22c55e', generating_levels:'#38bdf8', compiling:'#c084fc', evaluating:'#facc15', syncing:'#60a5fa', starting:'#38bdf8', godot_eval:'#2dd4bf', error:'#f43f5e', idle:'#94a3b8'};
+    const pCol = pColors[ps.state] || '#94a3b8';
+    const pill = document.getElementById('procPill');
+    pill.textContent = (ps.label || ps.state || 'IDLE').toUpperCase();
+    pill.style.color = pCol; pill.style.borderColor = pCol; pill.style.background = `${pCol}22`;
+    document.getElementById('procDetail').textContent = ps.detail || '—';
+
+    const mem = st.latest_mem;
+    if (mem) {
+      document.getElementById('mVram').textContent = mem.gpu_vram_alloc_gb !== undefined
+        ? (mem.gpu_vram_total_gb ? `${mem.gpu_vram_alloc_gb}/${mem.gpu_vram_total_gb}G` : `${mem.gpu_vram_alloc_gb}G`)
+        : '—';
+      const rUsed = mem.sys_ram_used_gb !== undefined ? mem.sys_ram_used_gb : mem.sys_ram_rss_gb;
+      document.getElementById('mRam').textContent = rUsed !== undefined
+        ? (mem.sys_ram_total_gb ? `RAM ${rUsed}/${mem.sys_ram_total_gb}G` : `RAM ${rUsed}G`)
+        : 'RAM —';
+    }
+    const chkTs = st.eval_state && st.eval_state.last_checked_ts;
+    const syncErr = st.eval_state && st.eval_state.last_sync_error;
+    document.getElementById('mChk').textContent = chkTs ? fmtAge(chkTs) : '—';
+    document.getElementById('mErr').textContent = syncErr ? String(syncErr).slice(0, 48) : 'OK';
 
     if (st.best_sim_official) {
       const b = st.best_sim_official;
@@ -342,6 +383,13 @@ async function refreshData() {
     drawChart('cFps', [
       {color: '#38bdf8', pts: met.map(r => [r.update, Number(r.physics_fps || 0)])}
     ], maxFps * 1.1, '');
+
+    const memRows = met.filter(r => r.gpu_vram_alloc_gb !== undefined || r.sys_ram_used_gb !== undefined || r.sys_ram_rss_gb !== undefined);
+    const maxMem = Math.max(4, ...memRows.map(r => Math.max(Number(r.gpu_vram_alloc_gb || 0), Number(r.sys_ram_used_gb || r.sys_ram_rss_gb || 0))));
+    drawChart('cMem', [
+      {color: '#38bdf8', pts: memRows.filter(r => r.gpu_vram_alloc_gb !== undefined).map(r => [r.update, Number(r.gpu_vram_alloc_gb || 0)])},
+      {color: '#22c55e', pts: memRows.map(r => [r.update, Number(r.sys_ram_used_gb ?? r.sys_ram_rss_gb ?? 0)])}
+    ], maxMem * 1.15, 'G');
   } catch (err) {
     document.getElementById('statusDot').className = 'dot offline';
     document.getElementById('freshTxt').textContent = 'Connection error';

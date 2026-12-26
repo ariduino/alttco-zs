@@ -108,7 +108,7 @@ class IMPALAGRUActorCritic(nn.Module):
     def initial_hidden(self, batch_size: int, device: torch.device | str = "cpu") -> torch.Tensor:
         return torch.zeros(1, batch_size, self.gru_hidden, dtype=torch.float32, device=device)
 
-    def encode_obs(self, spatial: torch.Tensor, prop: torch.Tensor) -> torch.Tensor:
+    def encode_obs_eager(self, spatial: torch.Tensor, prop: torch.Tensor) -> torch.Tensor:
         conv_dtype = self.cnn[0].conv.weight.dtype
         if not torch.is_autocast_enabled() and spatial.dtype != conv_dtype:
             spatial = spatial.to(conv_dtype)
@@ -116,6 +116,9 @@ class IMPALAGRUActorCritic(nn.Module):
         z_sp = self.cnn_proj(z_sp)
         z_pr = self.prop_mlp(prop)
         return self.fusion(torch.cat([z_sp, z_pr], dim=-1))
+
+    def encode_obs(self, spatial: torch.Tensor, prop: torch.Tensor) -> torch.Tensor:
+        return self.encode_obs_eager(spatial, prop)
 
     def forward_step(
         self,
@@ -156,6 +159,28 @@ class IMPALAGRUActorCritic(nn.Module):
         action = torch.argmax(logits, dim=-1) if deterministic else dist.sample()
         log_prob = dist.log_prob(action)
         return action, log_prob, value, h_next
+
+    @torch.no_grad()
+    def act_eager(
+        self,
+        spatial: torch.Tensor,
+        prop: torch.Tensor,
+        h: torch.Tensor,
+        done_prev: torch.Tensor | None = None,
+        deterministic: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Single-step action using uncompiled encode_obs_eager (avoids torch.compile recompiles on variable bootstrap batches)."""
+        if done_prev is not None:
+            keep = (1.0 - done_prev.float()).reshape(1, -1, 1)
+            h = h * keep
+        feat = self.encode_obs_eager(spatial, prop).unsqueeze(0)
+        out, h_next = self.gru(feat, h)
+        out = out.squeeze(0)
+        logits = self.actor(out)
+        value = self.critic(out).squeeze(-1)
+        dist = torch.distributions.Categorical(logits=logits)
+        action = torch.argmax(logits, dim=-1) if deterministic else dist.sample()
+        return action, dist.log_prob(action), value, h_next
 
     def evaluate_sequences(
         self,

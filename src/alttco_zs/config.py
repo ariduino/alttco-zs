@@ -26,6 +26,8 @@ VAL_SUITE_PATH = DATA_DIR / "val_suite.npz"
 CHECKPOINTS_DIR = Path(os.environ.get("ALTTCO_ZS_CHECKPOINTS_DIR", str(PROJECT_ROOT / "checkpoints"))).resolve()
 RUNS_DIR = Path(os.environ.get("ALTTCO_ZS_RUNS_DIR", str(PROJECT_ROOT / "runs"))).resolve()
 METRICS_PATH = RUNS_DIR / "metrics.jsonl"
+STATUS_PATH = RUNS_DIR / "status.json"
+REMOTE_STATUS_PATH = RUNS_DIR / "remote_status.json"
 EVALS_DIR = Path(os.environ.get("ALTTCO_ZS_EVALS_DIR", str(PROJECT_ROOT / "evals"))).resolve()
 EVALS_HISTORY_PATH = EVALS_DIR / "history.jsonl"
 

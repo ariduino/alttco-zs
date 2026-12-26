@@ -22,9 +22,17 @@ from ..config import (
     EVALS_HISTORY_PATH,
     METRICS_PATH,
     OFFICIAL_LEVEL_PATH,
+    REMOTE_STATUS_PATH,
+    STATUS_PATH,
     ensure_dirs,
 )
-from ..eval.github_sync import has_git_remote, pull_runs_sync
+from ..eval.github_sync import (
+    SYNC_BRANCH,
+    get_remote_branch_sha,
+    has_git_remote,
+    pull_runs_sync,
+    pull_status_heartbeat,
+)
 from ..eval.godot_eval import eval_official_godot
 from ..model.network import IMPALAGRUActorCritic, load_checkpoint
 from ..procgen.chunk import InfiniteTowerStreamer
@@ -92,24 +100,88 @@ async def lan_readonly_guard(request: Request, call_next: Any) -> Any:
     return await call_next(request)
 
 
-# Shared runtime state for background eval & PB-triggered auto-watcher
+# Shared runtime state for background eval & fast SHA-gated watcher
 _STATE_LOCK = threading.Lock()
 _EVAL_STATE: dict[str, Any] = {
     "godot_eval_running": False,
     "last_godot_eval": None,
     "last_sync": None,
+    "last_checked_ts": None,
+    "last_sync_error": None,
+    "last_synced_sha": None,
     "last_seen_best_sim_score": -1.0,
     "auto_sync_enabled": has_git_remote(),
     "auto_watch_enabled": False,
 }
 _WATCHER_THREAD: threading.Thread | None = None
-_WATCH_INTERVAL_S = 300.0
+_WATCH_INTERVAL_S = 45.0
+_STATUS_STALE_S = 600.0
 
 
-def _sync_and_check_pb() -> dict[str, Any]:
+def _read_json_file(path: Path) -> dict[str, Any] | None:
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _compute_process_status(eval_state: dict[str, Any]) -> dict[str, Any]:
+    now = time.time()
+    if eval_state.get("godot_eval_running"):
+        return {
+            "state": "godot_eval",
+            "label": "Real-Godot Eval",
+            "detail": "Running headless Frame-0 official verification locally",
+            "updated_ts": round(now, 2),
+            "source": "local",
+        }
+    local_s = _read_json_file(STATUS_PATH)
+    remote_s = _read_json_file(REMOTE_STATUS_PATH)
+    chosen: dict[str, Any] | None = None
+    source = "none"
+    l_ts = float(local_s.get("updated_ts", 0.0)) if local_s else -1.0
+    r_ts = float(remote_s.get("updated_ts", 0.0)) if remote_s else -1.0
+    if l_ts >= r_ts and local_s is not None:
+        chosen, source = dict(local_s), "local"
+    elif remote_s is not None:
+        chosen, source = dict(remote_s), "remote"
+
+    if chosen is None:
+        return {
+            "state": "idle",
+            "label": "Idle",
+            "detail": "No active training heartbeat",
+            "updated_ts": None,
+            "source": "none",
+        }
+
+    st = str(chosen.get("state", "idle"))
+    upd_ts = float(chosen.get("updated_ts", 0.0))
+    age_s = max(0.0, now - upd_ts) if upd_ts > 0 else 1e9
+    if st == "finished":
+        chosen["state"] = "idle"
+        chosen["label"] = "Idle (last run finished)"
+    elif st not in ("idle", "error") and age_s > _STATUS_STALE_S:
+        chosen["state"] = "idle"
+        chosen["label"] = "Idle (heartbeat stale)"
+        chosen["detail"] = f"Last seen {int(age_s // 60)}m ago: {chosen.get('detail', '')}"
+    chosen["source"] = source
+    chosen["age_s"] = round(age_s, 1) if upd_ts > 0 else None
+    return chosen
+
+
+def _sync_and_check_pb(sha_hint: str | None = None) -> dict[str, Any]:
     res = pull_runs_sync()
+    now = round(time.time(), 2)
     with _STATE_LOCK:
-        _EVAL_STATE["last_sync"] = {"ts": round(time.time(), 2), **res}
+        _EVAL_STATE["last_checked_ts"] = now
+        _EVAL_STATE["last_sync"] = {"ts": now, **res}
+        _EVAL_STATE["last_sync_error"] = None if res.get("ok") else res.get("error")
+        if res.get("ok") and sha_hint:
+            _EVAL_STATE["last_synced_sha"] = sha_hint
     if res.get("ok"):
         metrics = _read_jsonl(METRICS_PATH, limit=1000)
         score, _ = _best_sim_score(metrics)
@@ -134,11 +206,27 @@ def _auto_watcher_loop() -> None:
         time.sleep(_WATCH_INTERVAL_S)
         with _STATE_LOCK:
             enabled = bool(_EVAL_STATE["auto_sync_enabled"] or _EVAL_STATE["auto_watch_enabled"])
-        if enabled and has_git_remote():
-            try:
-                _sync_and_check_pb()
-            except Exception:
-                pass
+            prev_sha = _EVAL_STATE.get("last_synced_sha")
+        if not (enabled and has_git_remote()):
+            continue
+        now = round(time.time(), 2)
+        with _STATE_LOCK:
+            _EVAL_STATE["last_checked_ts"] = now
+        try:
+            hb = pull_status_heartbeat()
+            if not hb.get("ok") and hb.get("error") not in (None, "No runs-status branch yet"):
+                with _STATE_LOCK:
+                    _EVAL_STATE["last_sync_error"] = hb.get("error")
+            sha = get_remote_branch_sha(SYNC_BRANCH)
+            if sha and sha != prev_sha:
+                _sync_and_check_pb(sha_hint=sha)
+            else:
+                with _STATE_LOCK:
+                    if _EVAL_STATE.get("last_sync_error") and hb.get("ok"):
+                        _EVAL_STATE["last_sync_error"] = None
+        except Exception as exc:
+            with _STATE_LOCK:
+                _EVAL_STATE["last_sync_error"] = str(exc)[:180]
 
 
 def _ensure_watcher_started() -> None:
@@ -295,7 +383,7 @@ class InfiniteDemoSession:
         copy_h = min(old_h - r_src0, new_h - r_dst0)
         copy_w = min(old_w, new_w)
         if copy_h > 0 and copy_w > 0:
-            for tattr in ("water_frozen", "cloud_poof", "spring_cd"):
+            for tattr in ("_water_frozen_until", "_cloud_poof_until", "_spring_cd_until"):
                 getattr(new_env, tattr)[0, r_dst0 : r_dst0 + copy_h, :copy_w] = getattr(old_env, tattr)[
                     0, r_src0 : r_src0 + copy_h, :copy_w
                 ]
@@ -427,6 +515,25 @@ def api_status() -> JSONResponse:
         es = dict(_EVAL_STATE)
 
     lan_ip = _detect_lan_ip()
+    proc_status = _compute_process_status(es)
+    latest_mem = None
+    if proc_status.get("mem"):
+        latest_mem = proc_status["mem"]
+    elif latest:
+        mem_keys = (
+            "gpu_vram_alloc_gb",
+            "gpu_vram_reserved_gb",
+            "gpu_vram_peak_gb",
+            "gpu_vram_total_gb",
+            "sys_ram_rss_gb",
+            "sys_ram_peak_gb",
+            "sys_ram_used_gb",
+            "sys_ram_total_gb",
+        )
+        present = {k: latest[k] for k in mem_keys if k in latest}
+        if present:
+            latest_mem = present
+
     return JSONResponse(
         {
             "ok": True,
@@ -438,6 +545,8 @@ def api_status() -> JSONResponse:
             "has_git_remote": has_git_remote(),
             "checkpoints": ckpts,
             "latest_metric": latest,
+            "latest_mem": latest_mem,
+            "process_status": proc_status,
             "best_sim_official": best_sim,
             "best_sim_score": sim_score,
             "best_godot_official": best_godot,

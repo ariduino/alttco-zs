@@ -215,14 +215,14 @@ def test_staggered_timeouts_spread_and_jitter():
     assert init_steps.shape == (64,)
     assert int(init_steps.min().item()) >= int(round(base * 0.50))
     assert int(init_steps.max().item()) <= int(round(base * 1.15))
-    # Ensure no single-step thundering herd (many distinct timeout steps)
-    assert len(set(init_steps.tolist())) >= 40
+    # Ensure no single-step thundering herd (grouped cleanly into discrete stagger buckets)
+    assert 8 <= len(set(init_steps.tolist())) <= 16
 
     resamp = _sample_episode_max_steps(
         tiers, mult=1.0, jitter=0.15, rng=rng, device=torch.device("cpu")
     )
-    assert int(resamp.min().item()) >= int(round(base * 0.85))
-    assert int(resamp.max().item()) <= int(round(base * 1.15))
+    assert int(resamp.min().item()) >= int(round(base * 0.85)) - 16
+    assert int(resamp.max().item()) <= int(round(base * 1.15)) + 16
 
 
 def test_verify_push_access_dry_run_preserves_remote_branch(tmp_path: Path):
@@ -256,13 +256,13 @@ def test_verify_push_access_dry_run_preserves_remote_branch(tmp_path: Path):
 
 def test_colab_runner_select_hparams():
     t4 = select_cuda_hparams(15.0, "Tesla T4")
-    assert t4["num_envs"] == 1024 and t4["max_frames_per_mb"] == 4096
+    assert t4["num_envs"] == 2048 and t4["max_frames_per_mb"] == 8192 and t4["procgen_workers"] == 2
 
     l4 = select_cuda_hparams(22.0, "NVIDIA L4")
-    assert l4["num_envs"] == 2048 and l4["max_frames_per_mb"] == 8192
+    assert l4["num_envs"] == 4096 and l4["max_frames_per_mb"] == 16384 and l4["procgen_workers"] == 4
 
     a100 = select_cuda_hparams(40.0, "NVIDIA A100")
-    assert a100["num_envs"] == 2048 and a100["max_frames_per_mb"] == 8192
+    assert a100["num_envs"] == 8192 and a100["max_frames_per_mb"] == 32768 and a100["procgen_workers"] == 4
 
 
 def test_colab_runner_preflight_error_aborts_before_training(tmp_path: Path, monkeypatch):

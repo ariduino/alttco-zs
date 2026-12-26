@@ -141,7 +141,7 @@ def test_embedded_tile_ejection():
         world_bounds=(0.0, 128.0, 200.0),
     )
     env = ALTTCOBatchEnv([spec], device="cpu")
-    env.water_frozen[0, 12, 8] = 200.0  # suddenly frozen solid!
+    env.set_water_frozen(0, 12, 8, 200.0)  # suddenly frozen solid!
     env.step_physics_frame(torch.tensor([0]))
     # Player bottom (y + 6) should be ejected to top of tile (y = 96 -> center y = 90)
     assert float(env.y[0]) <= 90.05

@@ -93,12 +93,21 @@
       <span id="actionStatus" style="font-size:12px;color:var(--accent);"></span>
     </div>
 
+    <div id="procBanner" class="card" style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px;padding:11px 14px;">
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+        <span id="procPill" class="badge" style="font-weight:700;text-transform:uppercase;">IDLE</span>
+        <span id="procDetail" style="font-size:13px;color:var(--text);">No active process</span>
+      </div>
+      <div id="procMeta" style="font-size:12px;color:var(--muted);text-align:right;">—</div>
+    </div>
+
     <div class="grid">
       <div class="card"><div class="label">Total Physics Frames</div><div class="value" id="vFrames">0</div><div class="sub" id="vDevice">—</div></div>
       <div class="card"><div class="label">Frontier Tier</div><div class="value" id="vTier">T1</div><div class="sub" id="vSpeedRamp">Speed ramp: 0%</div></div>
       <div class="card"><div class="label">Sim Official PB</div><div class="value" id="vSimPB">—</div><div class="sub" id="vSimPBSub">Held-out level.tscn</div></div>
       <div class="card"><div class="label">Real-Godot Official PB</div><div class="value" id="vGodotPB">—</div><div class="sub" id="vGodotPBSub">Authentic Frame-0</div></div>
       <div class="card"><div class="label">Val Unseen Win Rate</div><div class="value" id="vValWR">—</div><div class="sub" id="vValSub">50 frozen towers</div></div>
+      <div class="card"><div class="label">Memory (VRAM / RAM)</div><div class="value" id="vMem">—</div><div class="sub" id="vMemSub">—</div></div>
       <div class="card"><div class="label">Checkpoints</div><div class="value" id="vCkpts">0</div><div class="sub" id="vRemote">—</div></div>
     </div>
 
@@ -110,6 +119,17 @@
       <div class="card">
         <div class="label" style="margin-bottom:8px;">Official Tower Progress % (In-Sim vs Real Godot)</div>
         <canvas id="offChart" class="chart" width="560" height="240"></canvas>
+      </div>
+    </div>
+
+    <div class="row2">
+      <div class="card">
+        <div class="label" style="margin-bottom:8px;">Memory Usage Over Updates (VRAM cyan · RAM green, GB)</div>
+        <canvas id="memChart" class="chart" width="560" height="220"></canvas>
+      </div>
+      <div class="card">
+        <div class="label" style="margin-bottom:8px;">Throughput — Physics FPS</div>
+        <canvas id="fpsChart" class="chart" width="560" height="220"></canvas>
       </div>
     </div>
 
@@ -259,6 +279,44 @@ async function refreshOverview() {
   const evs = (await eRes.json()).rows || [];
 
   const lat = st.latest_metric;
+  const ps = st.process_status || {state:'idle', label:'Idle', detail:'—'};
+  const pillColors = {
+    training: ['#22c55e', '#22c55e22'],
+    generating_levels: ['#38bdf8', '#38bdf822'],
+    compiling: ['#c084fc', '#c084fc22'],
+    evaluating: ['#facc15', '#facc1522'],
+    syncing: ['#60a5fa', '#60a5fa22'],
+    starting: ['#38bdf8', '#38bdf822'],
+    godot_eval: ['#2dd4bf', '#2dd4bf22'],
+    error: ['#f43f5e', '#f43f5e22'],
+    idle: ['#94a3b8', '#94a3b822'],
+  };
+  const [pc, pbg] = pillColors[ps.state] || pillColors.idle;
+  const pill = document.getElementById('procPill');
+  pill.textContent = ps.label || ps.state || 'IDLE';
+  pill.style.color = pc; pill.style.background = pbg; pill.style.borderColor = pc;
+  document.getElementById('procDetail').textContent = ps.detail || '—';
+  const chkTs = st.eval_state && st.eval_state.last_checked_ts;
+  const errTxt = st.eval_state && st.eval_state.last_sync_error;
+  const ageStr = ps.updated_ts ? `hb ${Math.max(0, Math.round(Date.now()/1000 - ps.updated_ts))}s ago` : 'no hb';
+  const chkStr = chkTs ? ` · poll ${Math.max(0, Math.round(Date.now()/1000 - chkTs))}s ago` : '';
+  document.getElementById('procMeta').textContent = errTxt ? `Sync err: ${errTxt}` : `${ageStr}${chkStr}`;
+  document.getElementById('procMeta').style.color = errTxt ? '#f43f5e' : 'var(--muted)';
+
+  const mem = st.latest_mem;
+  if (mem) {
+    const vStr = mem.gpu_vram_alloc_gb !== undefined
+      ? (mem.gpu_vram_total_gb ? `${mem.gpu_vram_alloc_gb}/${mem.gpu_vram_total_gb}G` : `${mem.gpu_vram_alloc_gb}G`)
+      : '—';
+    const rUsed = mem.sys_ram_used_gb !== undefined ? mem.sys_ram_used_gb : mem.sys_ram_rss_gb;
+    const rStr = rUsed !== undefined
+      ? (mem.sys_ram_total_gb ? `RAM ${rUsed}/${mem.sys_ram_total_gb}G` : `RAM ${rUsed}G`)
+      : 'RAM —';
+    const pkStr = mem.gpu_vram_peak_gb !== undefined ? ` (peak ${mem.gpu_vram_peak_gb}G)` : '';
+    document.getElementById('vMem').textContent = vStr;
+    document.getElementById('vMemSub').textContent = `${rStr}${pkStr}`;
+  }
+
   document.getElementById('vFrames').textContent = lat ? (lat.total_physics_frames||0).toLocaleString() : '0';
   document.getElementById('vDevice').textContent = lat ? `${lat.device} · ${Math.round(lat.physics_fps||0).toLocaleString()} phys FPS` : 'Waiting for training';
   document.getElementById('vTier').textContent = lat ? `T${lat.frontier_tier}` : 'T1';
@@ -333,6 +391,18 @@ async function refreshOverview() {
     {color:'#38bdf8', pts: evalRows.map(r => [r.update, r.sim_official_progress_pct||0])},
     {color:'#22c55e', pts: evs.map(e => [e.update||0, e.progress_pct||0])},
   ], 100, '%');
+
+  const memRows = met.filter(r => r.gpu_vram_alloc_gb !== undefined || r.sys_ram_used_gb !== undefined || r.sys_ram_rss_gb !== undefined);
+  const maxMem = Math.max(4, ...memRows.map(r => Math.max(Number(r.gpu_vram_alloc_gb||0), Number(r.sys_ram_used_gb||r.sys_ram_rss_gb||0))));
+  drawLineChart('memChart', [
+    {color:'#38bdf8', pts: memRows.filter(r => r.gpu_vram_alloc_gb !== undefined).map(r => [r.update, Number(r.gpu_vram_alloc_gb||0)])},
+    {color:'#22c55e', pts: memRows.map(r => [r.update, Number(r.sys_ram_used_gb ?? r.sys_ram_rss_gb ?? 0)])},
+  ], maxMem * 1.15, 'G');
+
+  const maxFps = Math.max(1000, ...met.map(r => Number(r.physics_fps||0)));
+  drawLineChart('fpsChart', [
+    {color:'#38bdf8', pts: met.map(r => [r.update, Number(r.physics_fps||0)])},
+  ], maxFps * 1.1, '');
 }
 
 function connectInfinite(onOpenReset=false) {

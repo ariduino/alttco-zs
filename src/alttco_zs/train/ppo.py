@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import math
+import multiprocessing
 import queue
 import threading
 import time
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Callable, Sequence
@@ -14,7 +16,7 @@ from typing import Callable, Sequence
 import torch
 import torch.nn as nn
 
-from ..config import CHECKPOINTS_DIR, METRICS_PATH, OFFICIAL_LEVEL_PATH, VAL_SUITE_PATH, ensure_dirs
+from ..config import CHECKPOINTS_DIR, METRICS_PATH, OFFICIAL_LEVEL_PATH, STATUS_PATH, VAL_SUITE_PATH, ensure_dirs
 from ..eval.sim_eval import eval_combined_sim
 from ..model.network import IMPALAGRUActorCritic, load_checkpoint, save_checkpoint
 from ..procgen.generator import ProceduralTowerGenerator
@@ -23,6 +25,13 @@ from ..sim.domain_rand import DomainRandConfig
 from ..sim.env_batch import ALTTCOBatchEnv
 from ..sim.level_batch import LevelSpec
 from .curriculum import CurriculumController
+from .telemetry import StatusTracker, collect_memory_stats
+
+
+def _procgen_worker_batch(seed: int, tier: int, count: int) -> list[LevelSpec]:
+    """Top-level picklable worker generating a batch of verified towers on a spare CPU core."""
+    g = ProceduralTowerGenerator(seed=seed)
+    return [g.generate_tower(tier=tier) for _ in range(count)]
 
 
 @dataclass
@@ -63,9 +72,14 @@ class TrainConfig:
     resume_path: str | None = None
     checkpoints_dir: str = str(CHECKPOINTS_DIR)
     metrics_path: str = str(METRICS_PATH)
+    status_path: str = str(STATUS_PATH)
     max_episode_steps_mult: float = 1.0
     stagger_initial_timeouts: bool = True
     episode_timeout_jitter: float = 0.15
+    timeout_stagger_buckets: int = 16
+    init_tower_pool_size: int = 256
+    procgen_workers: int = 0
+    procgen_buffer_per_tier: int = 0
     max_duration_seconds: float = 0.0
 
 
@@ -136,7 +150,7 @@ def compute_chunk_milestone_update(
 
 
 class AsyncTowerProducer:
-    """Background daemon thread pre-generating verified procedural towers per tier."""
+    """Background daemon (+ optional spawn ProcessPoolExecutor) pre-generating verified towers per tier."""
 
     def __init__(
         self,
@@ -145,8 +159,10 @@ class AsyncTowerProducer:
         max_tier: int = 4,
         buffer_per_tier: int = 64,
         rng_state: dict | None = None,
+        num_workers: int = 0,
     ) -> None:
         self.max_tier = int(max_tier)
+        self.num_workers = max(0, int(num_workers))
         self._frontier_tier = max(1, min(self.max_tier, int(frontier_tier)))
         self._lock = threading.Lock()
         self._stop = threading.Event()
@@ -157,9 +173,19 @@ class AsyncTowerProducer:
             except Exception:
                 pass
         self._fallback_gen = ProceduralTowerGenerator(seed=seed + 7919)
+        self._seed_counter = int(seed) + 100003
         self._queues: dict[int, queue.Queue[LevelSpec]] = {
             t: queue.Queue(maxsize=max(8, int(buffer_per_tier))) for t in range(1, self.max_tier + 1)
         }
+        self._pool: ProcessPoolExecutor | None = None
+        if self.num_workers >= 2:
+            try:
+                self._pool = ProcessPoolExecutor(
+                    max_workers=self.num_workers,
+                    mp_context=multiprocessing.get_context("spawn"),
+                )
+            except Exception:
+                self._pool = None
         self._thread = threading.Thread(target=self._run, name="alttco-zs-procgen", daemon=True)
         self._thread.start()
 
@@ -170,14 +196,56 @@ class AsyncTowerProducer:
     def _next_tier_to_fill(self) -> int | None:
         with self._lock:
             ft = self._frontier_tier
-        # Prioritize current frontier tier first, then anti-forgetting earlier tiers
         order = [ft] + list(range(1, ft))
         for t in order:
             if not self._queues[t].full():
                 return t
         return None
 
+    def _next_seed(self) -> int:
+        with self._lock:
+            self._seed_counter += 17
+            return self._seed_counter
+
     def _run(self) -> None:
+        if self._pool is not None:
+            in_flight: list[tuple[int, object]] = []
+            batch_sz = 8
+            while not self._stop.is_set():
+                # Submit new batches up to num_workers + 2 in flight
+                while len(in_flight) < (self.num_workers + 2) and not self._stop.is_set():
+                    tier = self._next_tier_to_fill()
+                    if tier is None:
+                        break
+                    try:
+                        fut = self._pool.submit(_procgen_worker_batch, self._next_seed(), tier, batch_sz)
+                        in_flight.append((tier, fut))
+                    except Exception:
+                        break
+                if not in_flight:
+                    self._stop.wait(0.02)
+                    continue
+                still: list[tuple[int, object]] = []
+                for tier, fut in in_flight:
+                    if fut.done():  # type: ignore[attr-defined]
+                        try:
+                            specs = fut.result()  # type: ignore[attr-defined]
+                        except Exception:
+                            specs = []
+                        for spec in specs:
+                            if self._stop.is_set():
+                                return
+                            try:
+                                self._queues[tier].put(spec, timeout=0.05)
+                            except queue.Full:
+                                break
+                    else:
+                        still.append((tier, fut))
+                in_flight = still
+                if in_flight:
+                    self._stop.wait(0.01)
+            return
+
         while not self._stop.is_set():
             tier = self._next_tier_to_fill()
             if tier is None:
@@ -212,6 +280,11 @@ class AsyncTowerProducer:
     def close(self, timeout: float = 2.0) -> None:
         self._stop.set()
         self._thread.join(timeout=timeout)
+        if self._pool is not None:
+            try:
+                self._pool.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
 
 
 def resolve_device(pref: str = "auto") -> torch.device:
@@ -235,11 +308,16 @@ def _sample_episode_max_steps(
     jitter: float,
     rng: torch.Generator,
     device: torch.device,
+    step_quantum: int = 16,
 ) -> torch.Tensor:
     bases = torch.tensor([float(_max_steps_for_tier(int(t), mult)) for t in tiers], dtype=torch.float32)
     if jitter > 0.0 and len(tiers) > 0:
         scales = (1.0 - jitter) + (2.0 * jitter) * torch.rand(len(tiers), generator=rng)
         bases = bases * scales
+    if step_quantum > 1 and len(tiers) > 0:
+        # Quantize reset horizons into clean step buckets so done.any() fires in batches instead of every tick
+        lo_vals = torch.clamp_min((bases * 0.0 + 30.0), 30.0)
+        bases = torch.maximum(lo_vals, (bases / float(step_quantum)).round() * float(step_quantum))
     return torch.clamp_min(bases.round().long(), 30).to(device)
 
 
@@ -250,14 +328,21 @@ def _initial_staggered_max_steps(
     jitter: float,
     rng: torch.Generator,
     device: torch.device,
+    buckets: int = 16,
 ) -> torch.Tensor:
     if not stagger or len(tiers) <= 1:
-        return _sample_episode_max_steps(tiers, mult, jitter, rng, device)
+        return _sample_episode_max_steps(tiers, mult, jitter, rng, device, step_quantum=1)
     bases = torch.tensor([float(_max_steps_for_tier(int(t), mult)) for t in tiers], dtype=torch.float32)
     hi = 1.0 + max(0.0, float(jitter))
-    ramp = torch.linspace(0.50, hi, len(tiers))
-    perm = torch.randperm(len(tiers), generator=rng)
-    staggered = bases * ramp[perm]
+    if buckets > 0 and buckets < len(tiers):
+        b_scales = torch.linspace(0.55, hi, buckets)
+        b_idx = torch.arange(len(tiers)) % buckets
+        perm = torch.randperm(len(tiers), generator=rng)
+        staggered = bases * b_scales[b_idx[perm]]
+    else:
+        ramp = torch.linspace(0.50, hi, len(tiers))
+        perm = torch.randperm(len(tiers), generator=rng)
+        staggered = bases * ramp[perm]
     return torch.clamp_min(staggered.round().long(), 30).to(device)
 
 
@@ -286,9 +371,74 @@ def _compute_minibatch_count(B: int, T: int, min_mb: int, max_frames_per_mb: int
     return max(1, min(B, max(min_mb, needed)))
 
 
+def _generate_initial_tower_pool(
+    gen: ProceduralTowerGenerator,
+    curriculum: CurriculumController,
+    num_envs: int,
+    pool_size: int,
+    num_workers: int,
+    status_tracker: StatusTracker | None = None,
+    seed: int = 0,
+) -> list[LevelSpec]:
+    """Generate a fast pool of verified towers and tile across B slots (unique towers refill on reset)."""
+    eff_pool = min(num_envs, max(1, int(pool_size)))
+    if status_tracker is not None:
+        status_tracker.set_state(
+            "generating_levels",
+            "Generating Levels",
+            detail=f"Seeding {eff_pool}/{num_envs} initial towers...",
+            progress_pct=0.0,
+        )
+
+    pool_specs: list[LevelSpec] = []
+    if num_workers >= 2 and eff_pool >= 16:
+        try:
+            tiers = [curriculum.sample_tier() for _ in range(eff_pool)]
+            tier_counts: dict[int, int] = {}
+            for t in tiers:
+                tier_counts[t] = tier_counts.get(t, 0) + 1
+            with ProcessPoolExecutor(
+                max_workers=num_workers,
+                mp_context=multiprocessing.get_context("spawn"),
+            ) as pool:
+                futs = []
+                seq = 0
+                for t, cnt in tier_counts.items():
+                    rem = cnt
+                    while rem > 0:
+                        chunk = min(16, rem)
+                        futs.append(pool.submit(_procgen_worker_batch, seed + 9001 + seq * 37, t, chunk))
+                        seq += 1
+                        rem -= chunk
+                for fut in futs:
+                    pool_specs.extend(fut.result())
+                    if status_tracker is not None and len(pool_specs) % 32 == 0:
+                        status_tracker.set_state(
+                            "generating_levels",
+                            "Generating Levels",
+                            detail=f"Seeded {len(pool_specs)}/{eff_pool} towers",
+                            progress_pct=100.0 * len(pool_specs) / float(eff_pool),
+                        )
+        except Exception:
+            pool_specs = []
+
+    while len(pool_specs) < eff_pool:
+        pool_specs.append(gen.generate_tower(tier=curriculum.sample_tier()))
+        if status_tracker is not None and (len(pool_specs) % 32 == 0 or len(pool_specs) == eff_pool):
+            status_tracker.set_state(
+                "generating_levels",
+                "Generating Levels",
+                detail=f"Seeded {len(pool_specs)}/{eff_pool} towers",
+                progress_pct=100.0 * len(pool_specs) / float(eff_pool),
+            )
+
+    return [pool_specs[i % eff_pool] for i in range(num_envs)]
+
+
 def train_ppo(
     cfg: TrainConfig,
     sync_callback: Callable[[Path], None] | None = None,
+    status_tracker: StatusTracker | None = None,
 ) -> dict:
     """Run vectorized 30 Hz Recurrent PPO training on procedural towers."""
     ensure_dirs()
@@ -297,6 +447,8 @@ def train_ppo(
     ckpt_dir = Path(cfg.checkpoints_dir)
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     metrics_path = Path(cfg.metrics_path)
+    owns_tracker = status_tracker is None
+    tracker = status_tracker or StatusTracker(status_path=Path(cfg.status_path), device=device)
 
     gen = ProceduralTowerGenerator(seed=cfg.seed + 1000)
     curriculum = CurriculumController(start_tier=cfg.start_tier, seed=cfg.seed)
@@ -340,7 +492,15 @@ def train_ppo(
     B = cfg.num_envs
     T = cfg.rollout_len
     dr = DomainRandConfig(enabled=cfg.domain_rand)
-    init_levels = [gen.generate_tower(tier=curriculum.sample_tier()) for _ in range(B)]
+    init_levels = _generate_initial_tower_pool(
+        gen=gen,
+        curriculum=curriculum,
+        num_envs=B,
+        pool_size=cfg.init_tower_pool_size,
+        num_workers=cfg.procgen_workers,
+        status_tracker=tracker,
+        seed=cfg.seed + start_update * 101,
+    )
     env = ALTTCOBatchEnv(init_levels, device=device, domain_rand=dr, seed=cfg.seed + start_update * 10007)
 
     best_y = env.y.clone()
@@ -356,6 +516,7 @@ def train_ppo(
         cfg.episode_timeout_jitter,
         ep_rng,
         device,
+        buckets=cfg.timeout_stagger_buckets,
     )
 
     sp, pr = env.build_obs()
@@ -368,9 +529,10 @@ def train_ppo(
 
     if cfg.compile_mode and device.type == "cuda" and hasattr(torch, "compile"):
         try:
-            model.encode_obs = torch.compile(model.encode_obs, mode=cfg.compile_mode)  # type: ignore[method-assign]
+            tracker.set_state("compiling", "Compiling Kernels", detail=f"torch.compile(mode={cfg.compile_mode}, dynamic=True)")
+            model.encode_obs = torch.compile(model.encode_obs, mode=cfg.compile_mode, dynamic=True)  # type: ignore[method-assign]
         except Exception as e:
-            print(f"[v2] torch.compile skipped ({e}); continuing eager", flush=True)
+            print(f"[v3] torch.compile skipped ({e}); continuing eager", flush=True)
 
     last_summary: dict = {}
     t_start = time.perf_counter()
@@ -388,12 +550,17 @@ def train_ppo(
     chunk_ys_tensor = _build_chunk_ys_tensor(env.levels.specs, device=device)
     producer: AsyncTowerProducer | None = None
     if cfg.async_procgen and cfg.refresh_on_done:
-        buf_per_tier = max(64, min(384, max(1, B // 2)))
+        buf_per_tier = (
+            int(cfg.procgen_buffer_per_tier)
+            if cfg.procgen_buffer_per_tier > 0
+            else max(64, min(1024, max(1, B // 2)))
+        )
         producer = AsyncTowerProducer(
             seed=cfg.seed + 5000 + start_update * 31,
             frontier_tier=curriculum.frontier_tier,
             buffer_per_tier=buf_per_tier,
             rng_state=gen.rng.bit_generator.state,
+            num_workers=cfg.procgen_workers,
         )
 
     def _build_meta(extra: dict | None = None) -> dict:
@@ -414,6 +581,7 @@ def train_ppo(
     try:
         for upd in range(start_update + 1, start_update + cfg.total_updates + 1):
             t_upd = time.perf_counter()
+            t_replace_s = 0.0
             # Persistent entropy annealing across --resume runs
             frac = min(1.0, upd / float(max(1, ent_anneal_updates)))
             ent_coef = cfg.ent_coef_start + frac * (cfg.ent_coef_end - cfg.ent_coef_start)
@@ -425,6 +593,7 @@ def train_ppo(
             completed_ep_wins: list[int] = []
             chunk_milestones_tensor = torch.zeros((), dtype=torch.long, device=device)
 
+            t_rollout0 = time.perf_counter()
             with torch.no_grad():
                 for t in range(T):
                     sp_buf[t] = sp.to(buf_dtype)
@@ -471,14 +640,15 @@ def train_ppo(
                     done_buf[t] = done.float()
 
                     if done.any():
-                        # Proper timeout truncation bootstrapping: add gamma * V(s_final_before_reset)
+                        t_rep0 = time.perf_counter()
+                        # Eager timeout truncation bootstrap (zero torch.compile recompiles on variable len(t_ids)!)
                         if trunc.any():
                             t_ids = torch.nonzero(trunc, as_tuple=False).reshape(-1)
                             if amp_enabled:
                                 with torch.autocast("cuda", dtype=amp_dtype):
-                                    _, _, v_boot, _ = model.act(sp_next[t_ids], pr_next[t_ids], h[:, t_ids])
+                                    _, _, v_boot, _ = model.act_eager(sp_next[t_ids], pr_next[t_ids], h[:, t_ids])
                             else:
-                                _, _, v_boot, _ = model.act(sp_next[t_ids], pr_next[t_ids], h[:, t_ids])
+                                _, _, v_boot, _ = model.act_eager(sp_next[t_ids], pr_next[t_ids], h[:, t_ids])
                             rew[t_ids] += cfg.gamma * v_boot.float()
 
                         rew_buf[t] = rew
@@ -493,14 +663,16 @@ def train_ppo(
                             completed_ep_returns.append(float(ep_return[idx].item()))
                             completed_ep_wins.append(1 if w_ep else 0)
 
-                        # Per-slot replacement on done (never aborts active episodes mid-climb!)
+                        # Slot-only replacement & obs build (never touches active environments!)
                         if cfg.refresh_on_done:
                             new_tiers = [curriculum.sample_tier() for _ in done_id_list]
                             if producer is not None:
                                 new_specs = producer.get_batch(new_tiers)
                             else:
                                 new_specs = [gen.generate_tower(tier=tier_i) for tier_i in new_tiers]
-                            sp_reset, pr_reset = env.replace_levels(new_specs, env_mask=done)
+                            sp_reset, pr_reset = env.replace_levels(
+                                new_specs, env_mask=done, return_only_masked=True
+                            )
                             chunk_ys_tensor = _update_chunk_ys_rows(chunk_ys_tensor, done_ids, new_specs)
                             new_tiers_t = torch.tensor([s.tier for s in new_specs], dtype=torch.long, device=device)
                             new_max_t = _sample_episode_max_steps(
@@ -513,7 +685,7 @@ def train_ppo(
                             ep_tiers[done_ids] = new_tiers_t
                             ep_max_steps[done_ids] = new_max_t
                         else:
-                            sp_reset, pr_reset = env.reset(env_mask=done)
+                            sp_reset, pr_reset = env.reset(env_mask=done, return_only_masked=True)
                             ep_max_steps[done_ids] = _sample_episode_max_steps(
                                 ep_tiers[done_ids].tolist(),
                                 cfg.max_episode_steps_mult,
@@ -522,12 +694,15 @@ def train_ppo(
                                 device,
                             )
 
-                        best_y = torch.where(done, env.y, best_y)
-                        ep_steps = torch.where(done, torch.zeros_like(ep_steps), ep_steps)
-                        ep_return = torch.where(done, torch.zeros_like(ep_return), ep_return)
-                        ep_max_chunk = torch.where(done, torch.zeros_like(ep_max_chunk), ep_max_chunk)
-                        sp = torch.where(done[:, None, None, None], sp_reset, sp_next)
-                        pr = torch.where(done[:, None], pr_reset, pr_next)
+                        best_y[done_ids] = env.y[done_ids]
+                        ep_steps[done_ids] = 0
+                        ep_return[done_ids] = 0.0
+                        ep_max_chunk[done_ids] = 0
+                        sp = sp_next
+                        pr = pr_next
+                        sp[done_ids] = sp_reset
+                        pr[done_ids] = pr_reset
+                        t_replace_s += time.perf_counter() - t_rep0
                     else:
                         rew_buf[t] = rew
                         ep_return += rew
@@ -540,6 +715,7 @@ def train_ppo(
                 last_val = last_val.float()
 
             chunk_milestones_hit = int(chunk_milestones_tensor.item())
+            t_rollout_s = (time.perf_counter() - t_rollout0) - t_replace_s
 
             # GAE(lambda) — done_buf zeroes nxt_val across episode resets while truncs already received V(s_final)
             adv_buf = torch.zeros_like(rew_buf)
@@ -553,6 +729,7 @@ def train_ppo(
             ret_buf = adv_buf + val_buf
 
             # PPO update: re-shuffle every epoch, tensor_split drops ZERO remainder envs, VRAM-safe mb_count
+            t_ppo0 = time.perf_counter()
             model.train()
             mb_count = _compute_minibatch_count(B, T, cfg.minibatches, cfg.max_frames_per_mb)
             pg_losses: list[float] = []
@@ -609,9 +786,11 @@ def train_ppo(
                     vf_losses.append(float(vf_loss.item()))
                     entropies.append(float(ent_mean.item()))
 
+            t_ppo_s = time.perf_counter() - t_ppo0
             upd_dt = time.perf_counter() - t_upd
             fps_dec = (B * T) / max(upd_dt, 1e-6)
             fps_phys = fps_dec * FRAME_SKIP
+            mem_stats = collect_memory_stats(device)
 
             metric_row: dict = {
                 "ts": round(time.time(), 2),
@@ -622,6 +801,9 @@ def train_ppo(
                 "decision_hz": 30,
                 "decision_fps": round(fps_dec, 1),
                 "physics_fps": round(fps_phys, 1),
+                "t_rollout_s": round(t_rollout_s, 3),
+                "t_replace_s": round(t_replace_s, 3),
+                "t_ppo_s": round(t_ppo_s, 3),
                 "frontier_tier": curriculum.frontier_tier,
                 "speed_ramp": round(curriculum.speed_ramp, 3),
                 "ent_coef": round(ent_coef, 5),
@@ -629,6 +811,7 @@ def train_ppo(
                 "chunk_milestones_hit": chunk_milestones_hit,
                 "sp_buf_dtype": str(buf_dtype).replace("torch.", ""),
                 "async_procgen": producer is not None,
+                "procgen_workers": cfg.procgen_workers,
                 "train_win_rates": {str(t): round(v, 4) for t, v in curriculum.all_win_rates().items()},
                 "ep_return_mean": round(sum(completed_ep_returns) / len(completed_ep_returns), 3) if completed_ep_returns else None,
                 "ep_win_rate": round(sum(completed_ep_wins) / len(completed_ep_wins), 4) if completed_ep_wins else None,
@@ -636,11 +819,19 @@ def train_ppo(
                 "vf_loss": round(sum(vf_losses) / max(1, len(vf_losses)), 5),
                 "entropy": round(sum(entropies) / max(1, len(entropies)), 4),
                 "elapsed_s": round(time.perf_counter() - t_start, 2),
+                **mem_stats,
             }
 
             did_eval = bool(cfg.eval_every > 0 and (upd % cfg.eval_every == 0 or upd == start_update + cfg.total_updates))
             time_up = bool(cfg.max_duration_seconds > 0.0 and (time.perf_counter() - t_start) >= cfg.max_duration_seconds)
             if did_eval or time_up:
+                tracker.set_state(
+                    "evaluating",
+                    "Evaluating",
+                    detail=f"51-env Val + Official (update {upd})",
+                    update=upd,
+                    mem=mem_stats,
+                )
                 t_eval0 = time.perf_counter()
                 val_res, off_res = eval_combined_sim(
                     model,
@@ -696,6 +887,19 @@ def train_ppo(
             _append_metric(metrics_path, metric_row)
             last_summary = metric_row
 
+            tracker.set_state(
+                "training",
+                "Training",
+                detail=f"{metric_row['physics_fps']:,.0f} phys FPS | T{curriculum.frontier_tier} | r={t_rollout_s:.2f}s rep={t_replace_s:.2f}s ppo={t_ppo_s:.2f}s",
+                update=upd,
+                mem=mem_stats,
+                extra={
+                    "physics_fps": metric_row["physics_fps"],
+                    "total_physics_frames": metric_row["total_physics_frames"],
+                    "frontier_tier": curriculum.frontier_tier,
+                },
+            )
+
             if did_eval or upd % 10 == 0 or time_up:
                 extra_eval = ""
                 if did_eval or time_up:
@@ -704,8 +908,9 @@ def train_ppo(
                         f" val_prog={metric_row.get('val_overall_mean_prog_pct', 0.0):.1f}%"
                         f" off_prog={metric_row.get('sim_official_progress_pct', 0.0):.1f}%"
                     )
+                vram_tag = f" vram={mem_stats.get('gpu_vram_alloc_gb', 0):.1f}G" if "gpu_vram_alloc_gb" in mem_stats else ""
                 print(
-                    f"[upd {upd}] {metric_row['physics_fps']:,.0f} phys FPS | T{curriculum.frontier_tier}"
+                    f"[upd {upd}] {metric_row['physics_fps']:,.0f} phys FPS (r={t_rollout_s:.2f}s rep={t_replace_s:.2f}s ppo={t_ppo_s:.2f}s{vram_tag}) | T{curriculum.frontier_tier}"
                     f" | ret={metric_row['ep_return_mean']} | ent={metric_row['entropy']:.3f}"
                     f"{extra_eval} | {metric_row['elapsed_s']:.0f}s",
                     flush=True,
@@ -723,13 +928,23 @@ def train_ppo(
                 cfg.sync_interval_minutes > 0.0 and (now_t - last_sync_t) >= cfg.sync_interval_minutes * 60.0
             )
             if sync_callback is not None and (did_sync_step or did_sync_time or time_up):
+                tracker.set_state("syncing", "Syncing to GitHub", detail=f"Pushing runs-sync (update {upd})", update=upd, mem=mem_stats)
                 sync_callback(ckpt_dir)
                 last_sync_t = time.perf_counter()
+                tracker.set_state("training", "Training", detail=f"Resumed after sync (update {upd})", update=upd, mem=mem_stats)
 
             if time_up:
                 break
+        if owns_tracker:
+            tracker.set_state("finished", "Idle (last run finished)", detail=f"Finished at update {last_summary.get('update', '?')}", update=last_summary.get("update"))
+    except Exception as exc:
+        if owns_tracker:
+            tracker.set_state("error", "Error", detail=str(exc)[:180])
+        raise
     finally:
         if producer is not None:
             producer.close()
+        if owns_tracker:
+            tracker.close()
 
     return last_summary

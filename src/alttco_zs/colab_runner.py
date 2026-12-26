@@ -1,22 +1,24 @@
-"""Zero-maintenance Colab session runner for ALTTCO Zero-Shot (alttco-zs).
+"""Zero-maintenance Colab session runner for ALTTCO Zero-Shot (alttco-zs v3).
 
-Keeps all GPU sizing, checkpoint pulling, GH_TOKEN write preflight checks,
-v2 TrainConfig hyperparameters, and final runs-sync pushing in Git so a tiny
-2-cell Drive notebook never goes stale across future upgrades.
+Sizes NUM_ENVS / MAX_FRAMES_MB / multi-worker procgen to maximize Colab High-RAM
+L4 / A100 / T4 utilization, pushes lightweight <1 KB runs-status heartbeats,
+runs GH_TOKEN write preflight checks, and guarantees final runs-sync push.
 """
 
 from __future__ import annotations
 
 import argparse
 import os
+import time
 from pathlib import Path
 from typing import Any
 
 import torch
 
-from .config import CHECKPOINTS_DIR, METRICS_PATH, PROJECT_ROOT
-from .eval.github_sync import pull_runs_sync, push_runs_sync, verify_push_access
+from .config import CHECKPOINTS_DIR, METRICS_PATH, PROJECT_ROOT, STATUS_PATH
+from .eval.github_sync import pull_runs_sync, push_runs_sync, push_status_heartbeat, verify_push_access
 from .train.ppo import TrainConfig, train_ppo
+from .train.telemetry import StatusTracker
 
 
 class PreflightError(RuntimeError):
@@ -24,40 +26,56 @@ class PreflightError(RuntimeError):
 
 
 def select_cuda_hparams(vram_gb: float, gpu_name: str = "") -> dict[str, Any]:
-    """Select VRAM-safe v2 rollout/minibatch settings for the detected Colab GPU."""
-    if vram_gb >= 20.0:
-        # v2 bf16 sp_buf halves VRAM -> unlocks B=2048 on L4 (22 GB) and A100
+    """Select VRAM-safe v3 rollout/minibatch/procgen settings maximizing Colab GPU + High-RAM."""
+    if vram_gb >= 35.0:
         return {
             "gpu_name": gpu_name,
             "vram_gb": round(float(vram_gb), 1),
-            "num_envs": 2048,
-            "max_frames_per_mb": 8192,
+            "num_envs": 8192,
+            "max_frames_per_mb": 32768,
             "compile_mode": "default",
+            "procgen_workers": 4,
+            "eval_every": 20,
+        }
+    if vram_gb >= 20.0:
+        # L4 22.5 GB High-RAM: saturate ~13-16 GB VRAM + 4 vCPUs + RAM tower cache
+        return {
+            "gpu_name": gpu_name,
+            "vram_gb": round(float(vram_gb), 1),
+            "num_envs": 4096,
+            "max_frames_per_mb": 16384,
+            "compile_mode": "default",
+            "procgen_workers": 4,
+            "eval_every": 20,
         }
     return {
         "gpu_name": gpu_name,
         "vram_gb": round(float(vram_gb), 1),
-        "num_envs": 1024,
-        "max_frames_per_mb": 4096,
+        "num_envs": 2048,
+        "max_frames_per_mb": 8192,
         "compile_mode": "default",
+        "procgen_workers": 2,
+        "eval_every": 30,
     }
 
 
 def run_colab_session(
     minutes: float = 60.0,
-    eval_every: int = 40,
+    eval_every: int | None = None,
     sync_every: int = 20,
     sync_interval_minutes: float = 10.0,
     require_push_access: bool = True,
     num_envs: int | None = None,
     max_frames_per_mb: int | None = None,
     compile_mode: str | None = None,
+    procgen_workers: int | None = None,
     device: str = "cuda",
     checkpoints_dir: Path = CHECKPOINTS_DIR,
     metrics_path: Path = METRICS_PATH,
+    status_path: Path = STATUS_PATH,
     repo_root: Path = PROJECT_ROOT,
 ) -> dict[str, Any]:
-    """Run a self-contained v2 training session with pull, preflight, and guaranteed final sync."""
+    """Run a self-contained v3 training session with pull, preflight, live status, and final sync."""
     if device == "cuda":
         assert torch.cuda.is_available(), "Enable a GPU runtime (T4 / L4 / A100) in Colab!"
         gpu_name = torch.cuda.get_device_name(0)
@@ -70,18 +88,29 @@ def run_colab_session(
             "num_envs": 128,
             "max_frames_per_mb": 4096,
             "compile_mode": "",
+            "procgen_workers": 0,
+            "eval_every": 20,
         }
 
     use_num_envs = int(num_envs if num_envs is not None else hparams["num_envs"])
     use_max_mb = int(max_frames_per_mb if max_frames_per_mb is not None else hparams["max_frames_per_mb"])
     use_compile = str(compile_mode if compile_mode is not None else hparams["compile_mode"])
-    hparams["num_envs"] = use_num_envs
-    hparams["max_frames_per_mb"] = use_max_mb
-    hparams["compile_mode"] = use_compile
+    use_workers = int(procgen_workers if procgen_workers is not None else hparams["procgen_workers"])
+    use_eval_every = int(eval_every if eval_every is not None else hparams["eval_every"])
+    hparams.update(
+        {
+            "num_envs": use_num_envs,
+            "max_frames_per_mb": use_max_mb,
+            "compile_mode": use_compile,
+            "procgen_workers": use_workers,
+            "eval_every": use_eval_every,
+        }
+    )
 
     print(
         f"Hardware: {hparams['gpu_name']} ({hparams['vram_gb']:.1f} GB VRAM) -> "
-        f"NUM_ENVS={use_num_envs}, MAX_FRAMES_MB={use_max_mb}, compile={use_compile or 'off'}",
+        f"NUM_ENVS={use_num_envs}, MAX_FRAMES_MB={use_max_mb}, "
+        f"compile={use_compile or 'off'}, procgen_workers={use_workers}",
         flush=True,
     )
 
@@ -108,6 +137,27 @@ def run_colab_session(
             flush=True,
         )
 
+    expected_end_ts = time.time() + minutes * 60.0
+    hb_cb = (
+        (lambda payload: push_status_heartbeat(payload, repo_root=repo_root))
+        if has_token
+        else None
+    )
+    tracker = StatusTracker(
+        status_path=status_path,
+        device=device,
+        gpu_name=str(hparams["gpu_name"]),
+        expected_end_ts=expected_end_ts,
+        heartbeat_callback=hb_cb,
+        heartbeat_interval_s=60.0,
+    )
+    tracker.set_state(
+        "starting",
+        "Starting",
+        detail=f"Launching v3 ({use_num_envs} envs, {use_workers} procgen workers)",
+        force_heartbeat=True,
+    )
+
     latest = checkpoints_dir / "latest.pt"
     cfg = TrainConfig(
         device=device,
@@ -116,13 +166,16 @@ def run_colab_session(
         max_frames_per_mb=use_max_mb,
         total_updates=10000,
         max_duration_seconds=minutes * 60.0,
-        eval_every=eval_every,
+        eval_every=use_eval_every,
         eval_official_max_seconds=180.0,
         eval_stall_patience_s=25.0,
         save_every=20,
         sync_every=sync_every if has_token else 0,
         sync_interval_minutes=sync_interval_minutes if has_token else 0.0,
         async_procgen=True,
+        procgen_workers=use_workers,
+        init_tower_pool_size=256,
+        timeout_stagger_buckets=16,
         sp_buf_dtype="auto",
         compile_mode=use_compile,
         stagger_initial_timeouts=True,
@@ -131,6 +184,7 @@ def run_colab_session(
         use_amp=True,
         checkpoints_dir=str(checkpoints_dir),
         metrics_path=str(metrics_path),
+        status_path=str(status_path),
     )
 
     def _sync_cb(_d: Path) -> None:
@@ -145,8 +199,18 @@ def run_colab_session(
     summary: dict[str, Any] = {}
     final_sync: dict[str, Any] | None = None
     try:
-        summary = train_ppo(cfg, sync_callback=_sync_cb if has_token else None)
+        summary = train_ppo(cfg, sync_callback=_sync_cb if has_token else None, status_tracker=tracker)
         print("Done:", summary, flush=True)
+        tracker.set_state(
+            "finished",
+            "Idle (last run finished)",
+            detail=f"Completed at upd {summary.get('update', '?')} ({summary.get('physics_fps', 0):,.0f} phys FPS)",
+            update=summary.get("update"),
+            force_heartbeat=True,
+        )
+    except Exception as exc:
+        tracker.set_state("error", "Error", detail=str(exc)[:180], force_heartbeat=True)
+        raise
     finally:
         if has_token:
             final_sync = push_runs_sync(
@@ -156,6 +220,7 @@ def run_colab_session(
             )
             tag = "final sync:" if final_sync.get("ok") else "WARNING FINAL SYNC FAILED:"
             print(tag, final_sync, flush=True)
+        tracker.close(flush_timeout=5.0)
 
     return {
         "hparams": hparams,
@@ -166,9 +231,9 @@ def run_colab_session(
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="Zero-maintenance Colab runner for alttco-zs")
+    parser = argparse.ArgumentParser(description="Zero-maintenance Colab runner for alttco-zs v3")
     parser.add_argument("--minutes", type=float, default=60.0)
-    parser.add_argument("--eval-every", type=int, default=40)
+    parser.add_argument("--eval-every", type=int, default=None)
     parser.add_argument("--sync-every", type=int, default=20)
     parser.add_argument("--sync-interval-minutes", type=float, default=10.0)
     parser.add_argument("--device", type=str, default="cuda")
