@@ -1,0 +1,13 @@
+{
+  "files": [
+    "latest.pt",
+    "best_val.pt",
+    "best_official_sim.pt",
+    "metrics.jsonl"
+  ],
+  "last_update": 3841,
+  "total_env_steps": 1006895104,
+  "best_sim_official_progress_pct": 13.32,
+  "best_sim_official_completed": false,
+  "best_sim_official_time_s": null
+}
