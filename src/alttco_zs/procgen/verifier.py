@@ -32,15 +32,11 @@ def _standable_and_obstacle_masks(chunk: Chunk) -> tuple[np.ndarray, np.ndarray]
     cloud = chunk.special == TILE_CLOUD
     vert_cloud = _vertical_cloud_mask(chunk)
 
-    # Horizontal cloud ledges are always standable; water only standable when freezeable
-    # (natural 15s cycle always exists, so water is standable only if open approach or freezer present;
-    # here treat vertical cloud walls as obstacles unless a freezer exists in-chunk).
+    # Horizontal cloud ledges are standable; never rely on un-anchored water bridges to pass verification
     obstacle = solid.copy()
     if not has_freezer:
         obstacle |= vert_cloud
     stand = solid | (cloud & (~vert_cloud))
-    if has_freezer:
-        stand |= water
     return stand, obstacle
 
 
@@ -97,8 +93,7 @@ def verify_chunk(chunk: Chunk) -> tuple[bool, dict[str, Any]]:
             if on_spring:
                 break
 
-        max_up = 9 if on_spring else 5
-        max_dx_jump = 7
+        max_up = 8 if on_spring else 4
 
         # Walk left/right on same level
         for dc in (-1, 1):
@@ -106,12 +101,21 @@ def verify_chunk(chunk: Chunk) -> tuple[bool, dict[str, Any]]:
             if 1 <= nc < w - 1 and can_stand_at[r, nc] and _has_headroom(obstacle, r, nc):
                 out.append((r, nc))
 
-        # Jump arcs up / sideways & drops downward
+        # Jump arcs up / sideways & drops downward (realistic horizontal reach scaled by dy)
         for dy in range(-max_up, 12):
             nr = r + dy
             if nr < 0 or nr >= h:
                 continue
-            dx_lim = max_dx_jump if dy <= 2 else min(9, max_dx_jump + 2)
+            if on_spring:
+                dx_lim = 6
+            elif dy <= -4:
+                dx_lim = 5
+            elif dy <= -2:
+                dx_lim = 6
+            elif dy <= 2:
+                dx_lim = 6
+            else:
+                dx_lim = 7
             for dx in range(-dx_lim, dx_lim + 1):
                 if dx == 0 and dy == 0:
                     continue
@@ -161,13 +165,13 @@ def verify_chunk(chunk: Chunk) -> tuple[bool, dict[str, Any]]:
                 visited[nr, nc] = True
                 q.append((nr, nc))
 
-    # Exit reached if any cell in top 6 rows within exit_x_range (+margin) was reached
+    # Exit reached if any cell in top 5 rows within exit_x_range (+margin) was reached
     ex0, ex1 = chunk.exit_x_range
     ex0 = max(1, ex0 - 2)
     ex1 = min(w - 2, ex1 + 2)
     exit_cells = [
         (r, c)
-        for r in range(0, min(h, 6))
+        for r in range(0, min(h, 5))
         for c in range(ex0, ex1 + 1)
         if visited[r, c]
     ]
