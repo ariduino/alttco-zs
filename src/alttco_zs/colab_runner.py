@@ -62,21 +62,21 @@ def select_cuda_hparams(vram_gb: float, gpu_name: str = "", cpu_count: int | Non
             "ppo_epochs": 1,
             "compile_mode": "default",
             "procgen_workers": auto_procgen_workers(cpu_count, min_workers=4, max_workers=8),
-            "eval_every": 40,
-            "val_eval_every": 80,
+            "eval_every": 80,
+            "val_eval_every": 160,
         }
     if vram_gb >= 20.0:
-        # L4 22.5 GB High-RAM: 64 minibatches x 4096 frames (4x Adam steps vs v4) + auto workers
+        # L4 22.5 GB High-RAM: peaked at 12.5/22.0 GB with mb=4096, so 8192 fits comfortably
         return {
             "gpu_name": gpu_name,
             "vram_gb": round(float(vram_gb), 1),
             "num_envs": 4096,
-            "max_frames_per_mb": 4096,
+            "max_frames_per_mb": 8192,
             "ppo_epochs": 1,
             "compile_mode": "default",
             "procgen_workers": auto_procgen_workers(cpu_count, min_workers=4, max_workers=8),
-            "eval_every": 40,
-            "val_eval_every": 80,
+            "eval_every": 80,
+            "val_eval_every": 160,
         }
     return {
         "gpu_name": gpu_name,
@@ -86,8 +86,8 @@ def select_cuda_hparams(vram_gb: float, gpu_name: str = "", cpu_count: int | Non
         "ppo_epochs": 1,
         "compile_mode": "default",
         "procgen_workers": auto_procgen_workers(cpu_count, min_workers=2, max_workers=6),
-        "eval_every": 40,
-        "val_eval_every": 80,
+        "eval_every": 80,
+        "val_eval_every": 160,
     }
 
 
@@ -127,8 +127,8 @@ def run_colab_session(
             "ppo_epochs": 1,
             "compile_mode": "",
             "procgen_workers": 0,
-            "eval_every": 40,
-            "val_eval_every": 80,
+            "eval_every": 80,
+            "val_eval_every": 160,
         }
 
     use_num_envs = int(num_envs if num_envs is not None else hparams["num_envs"])
@@ -229,9 +229,9 @@ def run_colab_session(
         max_duration_seconds=minutes * 60.0,
         eval_every=use_eval_every,
         val_eval_every=use_val_eval_every,
-        eval_official_max_seconds=180.0,
+        eval_official_max_seconds=90.0,
         eval_official_rollouts=eval_official_rollouts,
-        eval_stall_patience_s=0.0,
+        eval_stall_patience_s=20.0,
         save_official_pb_ckpt=False,
         curriculum_mode="mid_tower",
         save_every=20,
