@@ -139,6 +139,8 @@ def _compute_process_status(eval_state: dict[str, Any]) -> dict[str, Any]:
             "label": "Real-Godot Eval",
             "detail": "Running headless Frame-0 official verification locally",
             "updated_ts": round(now, 2),
+            "remaining_s": None,
+            "elapsed_s": None,
             "source": "local",
         }
     local_s = _read_json_file(STATUS_PATH)
@@ -158,6 +160,8 @@ def _compute_process_status(eval_state: dict[str, Any]) -> dict[str, Any]:
             "label": "Idle",
             "detail": "No active training heartbeat",
             "updated_ts": None,
+            "remaining_s": None,
+            "elapsed_s": None,
             "source": "none",
         }
 
@@ -171,6 +175,16 @@ def _compute_process_status(eval_state: dict[str, Any]) -> dict[str, Any]:
         chosen["state"] = "idle"
         chosen["label"] = "Idle (heartbeat stale)"
         chosen["detail"] = f"Last seen {int(age_s // 60)}m ago: {chosen.get('detail', '')}"
+
+    if chosen["state"] != "idle":
+        st_ts = chosen.get("started_ts")
+        end_ts = chosen.get("expected_end_ts")
+        chosen["elapsed_s"] = round(max(0.0, now - float(st_ts)), 1) if st_ts else None
+        chosen["remaining_s"] = round(max(0.0, float(end_ts) - now), 1) if end_ts else None
+    else:
+        chosen["elapsed_s"] = None
+        chosen["remaining_s"] = None
+
     chosen["source"] = source
     chosen["age_s"] = round(age_s, 1) if upd_ts > 0 else None
     return chosen
@@ -275,7 +289,7 @@ def _best_sim_score(metrics: list[dict[str, Any]]) -> tuple[float, dict[str, Any
 
 
 def _pick_eval_checkpoint() -> Path | None:
-    for name in ("best_official_sim.pt", "best_val.pt", "latest.pt"):
+    for name in ("best_val.pt", "latest.pt", "best_official_sim.pt"):
         p = CHECKPOINTS_DIR / name
         if p.exists():
             return p
@@ -554,6 +568,12 @@ def api_status(fresh: bool = Query(default=False)) -> JSONResponse:
     elif latest and ("cpu_util_pct" in latest or "cpu_load_1m" in latest):
         latest_cpu = {k: latest[k] for k in ("cpu_util_pct", "cpu_load_1m", "cpu_cores") if k in latest}
 
+    latest_gpu = None
+    if proc_status.get("gpu"):
+        latest_gpu = proc_status["gpu"]
+    elif latest and ("gpu_util_pct" in latest or "gpu_power_w" in latest or "gpu_temp_c" in latest):
+        latest_gpu = {k: latest[k] for k in ("gpu_util_pct", "gpu_power_w", "gpu_temp_c") if k in latest}
+
     return JSONResponse(
         {
             "ok": True,
@@ -567,6 +587,7 @@ def api_status(fresh: bool = Query(default=False)) -> JSONResponse:
             "latest_metric": latest,
             "latest_mem": latest_mem,
             "latest_cpu": latest_cpu,
+            "latest_gpu": latest_gpu,
             "process_status": proc_status,
             "best_sim_official": best_sim,
             "best_sim_score": sim_score,

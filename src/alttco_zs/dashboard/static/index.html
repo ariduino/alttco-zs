@@ -94,12 +94,18 @@
       <span id="actionStatus" style="font-size:12px;color:var(--accent);"></span>
     </div>
 
-    <div id="procBanner" class="card" style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px;padding:11px 14px;">
-      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-        <span id="procPill" class="badge" style="font-weight:700;text-transform:uppercase;">IDLE</span>
-        <span id="procDetail" style="font-size:13px;color:var(--text);">No active process</span>
+    <div id="procBanner" class="card" style="margin-bottom:14px;padding:11px 14px;">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+          <span id="procPill" class="badge" style="font-weight:700;text-transform:uppercase;">IDLE</span>
+          <span id="procDetail" style="font-size:13px;color:var(--text);">No active process</span>
+          <span id="sessionCountdown" style="font-size:12px;color:var(--accent);font-weight:600;display:none;"></span>
+        </div>
+        <div id="procMeta" style="font-size:12px;color:var(--muted);text-align:right;">—</div>
       </div>
-      <div id="procMeta" style="font-size:12px;color:var(--muted);text-align:right;">—</div>
+      <div id="sessionProgWrap" class="bar-bg" style="display:none;height:5px;margin-top:8px;">
+        <div id="sessionProgFill" class="bar-fill" style="width:0%;background:var(--accent);"></div>
+      </div>
     </div>
 
     <div class="grid">
@@ -107,9 +113,11 @@
       <div class="card"><div class="label">Frontier Tier</div><div class="value" id="vTier">T1</div><div class="sub" id="vSpeedRamp">Speed ramp: 0%</div></div>
       <div class="card"><div class="label">Sim Official PB</div><div class="value" id="vSimPB">—</div><div class="sub" id="vSimPBSub">Held-out level.tscn</div></div>
       <div class="card"><div class="label">Real-Godot Official PB</div><div class="value" id="vGodotPB">—</div><div class="sub" id="vGodotPBSub">Authentic Frame-0</div></div>
-      <div class="card"><div class="label">Val Unseen Win Rate</div><div class="value" id="vValWR">—</div><div class="sub" id="vValSub">50 frozen towers</div></div>
+      <div class="card"><div class="label">Val Unseen Win Rate</div><div class="value" id="vValWR">—</div><div class="sub" id="vValSub">128 frozen towers</div></div>
       <div class="card"><div class="label">Memory (VRAM / RAM)</div><div class="value" id="vMem">—</div><div class="sub" id="vMemSub">—</div></div>
+      <div class="card"><div class="label">GPU Utilization</div><div class="value" id="vGpu">—</div><div class="sub" id="vGpuSub">—</div></div>
       <div class="card"><div class="label">CPU Usage</div><div class="value" id="vCpu">—</div><div class="sub" id="vCpuSub">—</div></div>
+      <div class="card"><div class="label">PPO Health</div><div class="value" id="vPpoHealth" style="font-size:16px;">—</div><div class="sub" id="vPpoHealthSub">KL / clip / EV / fall</div></div>
       <div class="card"><div class="label">Checkpoints</div><div class="value" id="vCkpts">0</div><div class="sub" id="vRemote">—</div></div>
     </div>
 
@@ -136,14 +144,14 @@
     </div>
 
     <div class="card" style="margin-bottom:16px;">
-      <div class="label" style="margin-bottom:8px;">CPU Utilization % (VM-wide incl. procgen workers)</div>
+      <div class="label" style="margin-bottom:8px;">GPU &amp; CPU Utilization % (GPU cyan · CPU gold)</div>
       <canvas id="cpuChart" class="chart" width="1120" height="190"></canvas>
     </div>
 
     <div class="row2">
       <div class="card">
-        <div class="label" style="margin-bottom:8px;">Archetype Win Rate Breakdown</div>
-        <table><thead><tr><th>Archetype</th><th>Win Rate</th></tr></thead><tbody id="archBody"><tr><td colspan="2" style="color:var(--muted)">No eval rows yet</td></tr></tbody></table>
+        <div class="label" style="margin-bottom:8px;" id="archHeader">Archetype Chunk Cross %</div>
+        <table><thead><tr><th>Archetype</th><th id="archCol">Cross Rate</th></tr></thead><tbody id="archBody"><tr><td colspan="2" style="color:var(--muted)">No eval rows yet</td></tr></tbody></table>
       </div>
       <div class="card">
         <div class="label" style="margin-bottom:8px;">Recent Real-Godot Verifications</div>
@@ -201,6 +209,37 @@
 <script>
 let infWS = null, infPaused = false;
 let infSolid = [], infSpecial = [], infMinCy = 0, infW = 66, infH = 120;
+let sessionActive = false, sessionStartTs = null, sessionEndTs = null;
+
+function fmtRemaining(sec) {
+  const s = Math.max(0, Math.floor(sec));
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
+  return h > 0 ? `~${h}h ${m}m left` : `~${m}m ${String(r).padStart(2, '0')}s left`;
+}
+
+function updateSessionCountdown() {
+  const cdEl = document.getElementById('sessionCountdown');
+  const wrapEl = document.getElementById('sessionProgWrap');
+  const fillEl = document.getElementById('sessionProgFill');
+  if (!cdEl || !wrapEl || !fillEl) return;
+  if (!sessionActive || !sessionEndTs) {
+    cdEl.style.display = 'none';
+    wrapEl.style.display = 'none';
+    return;
+  }
+  const now = Date.now() / 1000;
+  const rem = Math.max(0, sessionEndTs - now);
+  const endStr = new Date(sessionEndTs * 1000).toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'});
+  cdEl.textContent = `${fmtRemaining(rem)} · ends ${endStr}`;
+  cdEl.style.display = 'inline';
+  if (sessionStartTs && sessionEndTs > sessionStartTs) {
+    const pct = Math.min(100, Math.max(0, ((now - sessionStartTs) / (sessionEndTs - sessionStartTs)) * 100));
+    fillEl.style.width = `${pct.toFixed(1)}%`;
+    wrapEl.style.display = 'block';
+  } else {
+    wrapEl.style.display = 'none';
+  }
+}
 
 function showTab(name, btn) {
   document.querySelectorAll('.tab').forEach(el => el.classList.remove('active'));
@@ -366,6 +405,10 @@ async function refreshOverview(fresh=false) {
   const chkStr = chkTs ? ` · poll ${Math.max(0, Math.round(Date.now()/1000 - chkTs))}s ago` : '';
   document.getElementById('procMeta').textContent = errTxt ? `Sync err: ${errTxt}` : `${ageStr}${chkStr}`;
   document.getElementById('procMeta').style.color = errTxt ? '#f43f5e' : 'var(--muted)';
+  sessionActive = ps.state !== 'idle' && ps.state !== 'finished' && ps.state !== 'error';
+  sessionStartTs = ps.started_ts ? Number(ps.started_ts) : null;
+  sessionEndTs = ps.expected_end_ts ? Number(ps.expected_end_ts) : null;
+  updateSessionCountdown();
 
   const mem = st.latest_mem;
   if (mem) {
@@ -380,11 +423,26 @@ async function refreshOverview(fresh=false) {
     document.getElementById('vMem').textContent = vStr;
     document.getElementById('vMemSub').textContent = `${rStr}${pkStr}`;
   }
+  const gpu = st.latest_gpu;
+  if (gpu && (gpu.gpu_util_pct !== undefined || gpu.gpu_power_w !== undefined || gpu.gpu_temp_c !== undefined)) {
+    document.getElementById('vGpu').textContent = gpu.gpu_util_pct !== undefined ? `${gpu.gpu_util_pct}%` : '—';
+    const pTxt = gpu.gpu_power_w !== undefined ? `${gpu.gpu_power_w}W` : '';
+    const tTxt = gpu.gpu_temp_c !== undefined ? `${gpu.gpu_temp_c}°C` : '';
+    document.getElementById('vGpuSub').textContent = [pTxt, tTxt].filter(Boolean).join(' · ') || '—';
+  }
   const cpu = st.latest_cpu;
   if (cpu) {
     document.getElementById('vCpu').textContent = cpu.cpu_util_pct !== undefined ? `${cpu.cpu_util_pct}%` : '—';
     const coresStr = cpu.cpu_cores ? ` / ${cpu.cpu_cores}c` : '';
     document.getElementById('vCpuSub').textContent = cpu.cpu_load_1m !== undefined ? `load ${cpu.cpu_load_1m}${coresStr}` : '—';
+  }
+  if (lat && lat.approx_kl !== undefined) {
+    const kl = Number(lat.approx_kl).toFixed(4);
+    const cf = lat.clipfrac !== undefined ? `${(Number(lat.clipfrac)*100).toFixed(1)}%` : '—';
+    document.getElementById('vPpoHealth').textContent = `KL ${kl}`;
+    const ev = lat.explained_variance !== undefined ? `EV ${Number(lat.explained_variance).toFixed(2)}` : '';
+    const fl = lat.fall_rate !== null && lat.fall_rate !== undefined ? `fall ${(Number(lat.fall_rate)*100).toFixed(0)}%` : '';
+    document.getElementById('vPpoHealthSub').textContent = [`clip ${cf}`, ev, fl].filter(Boolean).join(' · ');
   }
 
   document.getElementById('vFrames').textContent = lat ? (lat.total_physics_frames||0).toLocaleString() : '0';
@@ -408,7 +466,12 @@ async function refreshOverview(fresh=false) {
   if (st.best_sim_official) {
     const b = st.best_sim_official;
     document.getElementById('vSimPB').textContent = b.sim_official_completed ? `${b.sim_official_time_s}s` : `${b.sim_official_progress_pct}%`;
-    document.getElementById('vSimPBSub').textContent = b.sim_official_completed ? 'CLEARED (in-sim)' : `update ${b.update}`;
+    if (b.sim_official_median_pct !== undefined) {
+      const p50 = b.sim_official_reach_probs && b.sim_official_reach_probs['50'] !== undefined ? ` · P50t ${(b.sim_official_reach_probs['50']*100).toFixed(0)}%` : '';
+      document.getElementById('vSimPBSub').textContent = `med ${b.sim_official_median_pct}% / best ${b.sim_official_best_pct}%${p50}`;
+    } else {
+      document.getElementById('vSimPBSub').textContent = b.sim_official_completed ? 'CLEARED (in-sim)' : `update ${b.update}`;
+    }
   }
   if (st.best_godot_official) {
     const g = st.best_godot_official;
@@ -422,7 +485,12 @@ async function refreshOverview(fresh=false) {
     document.getElementById('vValWR').textContent = `${(lastE.val_overall_win_rate*100).toFixed(1)}%`;
     document.getElementById('vValSub').textContent = `Mean prog: ${lastE.val_overall_mean_prog_pct}%`;
     const ab = document.getElementById('archBody');
-    const arches = lastE.archetype_win_rates || {};
+    const hasChunkCross = lastE.archetype_chunk_cross_rates && Object.keys(lastE.archetype_chunk_cross_rates).length > 0;
+    const arches = hasChunkCross ? lastE.archetype_chunk_cross_rates : (lastE.archetype_win_rates || {});
+    const ah = document.getElementById('archHeader');
+    const ac = document.getElementById('archCol');
+    if (ah) ah.textContent = hasChunkCross ? 'Archetype Chunk Cross %' : 'Archetype Win Rate Breakdown';
+    if (ac) ac.textContent = hasChunkCross ? 'Cross Rate' : 'Win Rate';
     ab.textContent = '';
     const keys = Object.keys(arches).sort();
     if (!keys.length) {
@@ -475,7 +543,11 @@ async function refreshOverview(fresh=false) {
   ], maxMem * 1.15, 'G', {minX:0, maxX:fpsSeries.maxX, breaks:fpsSeries.breaks, labels:fpsSeries.labels, dots:false});
 
   const cpuSeries = buildChronoSeries(met, r => r.cpu_util_pct !== undefined ? Number(r.cpu_util_pct) : null);
-  drawLineChart('cpuChart', [{color:'#facc15', pts: cpuSeries.pts}], 100, '%', {minX:0, maxX:fpsSeries.maxX, breaks:fpsSeries.breaks, labels:fpsSeries.labels, dots:false});
+  const gpuSeries = buildChronoSeries(met, r => r.gpu_util_pct !== undefined ? Number(r.gpu_util_pct) : null);
+  drawLineChart('cpuChart', [
+    {color:'#38bdf8', pts: gpuSeries.pts},
+    {color:'#facc15', pts: cpuSeries.pts},
+  ], 100, '%', {minX:0, maxX:fpsSeries.maxX, breaks:fpsSeries.breaks, labels:fpsSeries.labels, dots:false});
 }
 
 function connectInfinite(onOpenReset=false) {
@@ -595,6 +667,7 @@ function renderInfinite(d) {
 
 refreshOverview();
 setInterval(refreshOverview, 3000);
+setInterval(updateSessionCountdown, 1000);
 </script>
 </body>
 </html>

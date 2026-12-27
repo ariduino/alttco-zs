@@ -42,9 +42,9 @@ def test_mirror_horizontal_preserves_chunk_seams():
 
 def test_val_suite_regenerated_valid_geometry():
     specs = build_val_suite(VAL_SUITE_PATH, seed=999991)
-    assert len(specs) == 50
+    assert len(specs) == 128
     loaded = load_val_suite(VAL_SUITE_PATH)
-    assert len(loaded) == 50
+    assert len(loaded) == 128
     for s in loaded:
         assert s.solid.shape[1] == 66
         assert s.spawn_xy[1] > s.goal_rect[3]
@@ -136,7 +136,7 @@ def test_embedded_tile_ejection():
         special=special,
         min_cx=0,
         min_cy=0,
-        spawn_xy=(68.0, 100.0),  # overlapping water tile row 12 (y=96..104)
+        spawn_xy=(68.0, 98.5),  # feet overlapping upper half of water tile row 12 (y=96..104)
         goal_rect=(0, 0, 1, 1),
         world_bounds=(0.0, 128.0, 200.0),
     )
@@ -171,7 +171,7 @@ def test_ppo_minibatch_scaling_no_drop_timeout_bootstrap_and_rng_resume(tmp_path
         eval_every=0,
         save_every=4,
         refresh_on_done=True,
-        max_episode_steps_mult=0.05,  # ~22 steps -> guarantees timeouts inside every rollout!
+        max_episode_steps_mult=0.01,  # ~30 steps (min_steps) -> guarantees timeouts inside 28-step rollouts!
         ent_anneal_updates=20,
         checkpoints_dir=str(ckpt_dir),
         metrics_path=str(metrics_path),
@@ -191,7 +191,7 @@ def test_ppo_minibatch_scaling_no_drop_timeout_bootstrap_and_rng_resume(tmp_path
         eval_every=0,
         save_every=2,
         refresh_on_done=True,
-        max_episode_steps_mult=0.05,
+        max_episode_steps_mult=0.01,
         ent_anneal_updates=20,
         resume_path=str(ckpt_dir / "latest.pt"),
         checkpoints_dir=str(ckpt_dir),

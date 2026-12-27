@@ -151,6 +151,96 @@ def stack_chunks_to_level(
     )
 
 
+def find_verified_standing_spawn(
+    spec: LevelSpec,
+    target_y: float,
+    search_rows: int = 5,
+) -> tuple[float, float] | None:
+    """Locate a verified standing cell (solid below, 2 air tiles above, no specials) near target_y."""
+    h, w = spec.height, spec.width
+    if h < 4 or w < 5:
+        return None
+    r0 = int(round(float(target_y) / float(TILE_SIZE))) - spec.min_cy
+    row_lo = max(2, r0 - search_rows)
+    row_hi = min(h - 2, r0 + search_rows)
+    if row_lo > row_hi:
+        return None
+    mid_c = w // 2
+    rows = sorted(range(row_lo, row_hi + 1), key=lambda r: abs(r - r0))
+    cols = sorted(range(2, w - 2), key=lambda c: abs(c - mid_c))
+    for r in rows:
+        for c in cols:
+            if (
+                bool(spec.solid[r + 1, c])
+                and not bool(spec.solid[r, c])
+                and not bool(spec.solid[r - 1, c])
+                and int(spec.special[r, c]) == 0
+                and int(spec.special[r - 1, c]) == 0
+            ):
+                wx = (c + spec.min_cx + 0.5) * float(TILE_SIZE)
+                wy = (r + spec.min_cy + 1.0) * float(TILE_SIZE) - 6.0
+                return (wx, wy)
+    return None
+
+
+def make_mid_tower_segment(
+    spec: LevelSpec,
+    rng: np.random.Generator,
+    min_chunks: int = 2,
+    max_chunks: int = 4,
+) -> LevelSpec:
+    """Create a mid-tower training segment preserving the full underlying tower geometry."""
+    n_chunks = len(spec.chunk_ys)
+    if n_chunks < min_chunks + 1:
+        return spec
+
+    start_idx = int(rng.integers(0, n_chunks - min_chunks + 1))
+    span = int(rng.integers(min_chunks, max_chunks + 1))
+    end_idx = min(n_chunks - 1, start_idx + span - 1)
+
+    if start_idx == 0:
+        spawn_xy = spec.spawn_xy
+    else:
+        found = find_verified_standing_spawn(spec, spec.chunk_ys[start_idx - 1])
+        spawn_xy = found if found is not None else spec.spawn_xy
+
+    if end_idx == n_chunks - 1:
+        goal_rect = spec.goal_rect
+    else:
+        g_found = find_verified_standing_spawn(spec, spec.chunk_ys[end_idx])
+        if g_found is not None:
+            gx, gy = g_found
+        else:
+            gx = (spec.min_cx + spec.width * 0.5) * float(TILE_SIZE)
+            gy = float(spec.chunk_ys[end_idx])
+        goal_rect = (gx - 10.0, gy - 52.0, gx + 10.0, gy + 6.0)
+
+    if spawn_xy[1] <= goal_rect[3] + 16.0:
+        return spec
+
+    goal_cy = 0.5 * (goal_rect[1] + goal_rect[3])
+    seg_chunk_ys = [
+        float(cy)
+        for cy in spec.chunk_ys
+        if float(cy) < spawn_xy[1] - float(TILE_SIZE) and float(cy) >= goal_cy - float(TILE_SIZE)
+    ]
+    seg_archs = spec.archetypes[start_idx : end_idx + 1] if spec.archetypes else []
+    return LevelSpec(
+        solid=spec.solid,
+        special=spec.special,
+        min_cx=spec.min_cx,
+        min_cy=spec.min_cy,
+        spawn_xy=spawn_xy,
+        goal_rect=goal_rect,
+        world_bounds=spec.world_bounds,
+        tier=spec.tier,
+        archetypes=seg_archs or list(spec.archetypes),
+        chunk_ys=seg_chunk_ys,
+        infinite=False,
+        name=f"{spec.name}_mid{start_idx}_{end_idx}",
+    )
+
+
 class InfiniteTowerStreamer:
     """Streams endless stacked chunks upward as the player climbs."""
 

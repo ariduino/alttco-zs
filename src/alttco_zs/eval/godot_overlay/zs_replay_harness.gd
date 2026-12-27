@@ -8,6 +8,9 @@ const LEVEL_SCENE_PATH := "res://scenes/level.tscn"
 var _replay_path: String = ""
 var _trace_out: String = ""
 var _max_frames: int = 0
+var _has_start_pos: bool = false
+var _start_x: float = 0.0
+var _start_y: float = 0.0
 var _actions: PackedByteArray = PackedByteArray()
 var _prev_mask: int = 0
 var _frame_idx: int = 0
@@ -40,6 +43,8 @@ func _ready() -> void:
 
 	_player = _level.get_node("Player")
 	_player.zs_use_virtual_input = false
+	if _has_start_pos:
+		_player.global_position = Vector2(_start_x, _start_y)
 	_game_end = _level.get_node("GameEnd")
 	_silence_recursive(_level)
 
@@ -82,6 +87,14 @@ func _parse_args() -> void:
 			i += 2
 		elif args[i] == "--max-frames" and i + 1 < args.size():
 			_max_frames = int(args[i + 1])
+			i += 2
+		elif args[i] == "--start-x" and i + 1 < args.size():
+			_start_x = float(args[i + 1])
+			_has_start_pos = true
+			i += 2
+		elif args[i] == "--start-y" and i + 1 < args.size():
+			_start_y = float(args[i + 1])
+			_has_start_pos = true
 			i += 2
 		else:
 			i += 1

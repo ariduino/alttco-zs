@@ -60,14 +60,14 @@ def test_infinite_tower_streamer_advances():
 
 def test_build_and_load_val_suite():
     specs = build_val_suite(VAL_SUITE_PATH, seed=999991)
-    assert len(specs) == 50
+    assert len(specs) == 128
     loaded = load_val_suite(VAL_SUITE_PATH)
-    assert len(loaded) == 50
+    assert len(loaded) == 128
     tiers = [s.tier for s in loaded]
-    assert tiers.count(1) == 10
-    assert tiers.count(2) == 10
-    assert tiers.count(3) == 15
-    assert tiers.count(4) == 15
+    assert tiers.count(1) == 32
+    assert tiers.count(2) == 32
+    assert tiers.count(3) == 32
+    assert tiers.count(4) == 32
 
 
 def test_contact_sheet_renders():

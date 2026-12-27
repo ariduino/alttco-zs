@@ -105,6 +105,7 @@ class ALTTCOBatchEnv:
         device: torch.device | str = "cpu",
         domain_rand: DomainRandConfig | None = None,
         seed: int = 0,
+        wide_view: bool = False,
     ) -> None:
         self.device = torch.device(device)
         if isinstance(levels, LevelBatch):
@@ -117,6 +118,8 @@ class ALTTCOBatchEnv:
         self.H = self.levels.max_h
         self.W = self.levels.max_w
         self.domain_rand = domain_rand or DomainRandConfig(enabled=False)
+        self.wide_view = bool(wide_view)
+        self.obs_channels = OBS_CHANNELS + (1 if self.wide_view else 0)
 
         self._gen = torch.Generator(device="cpu")
         self._gen.manual_seed(seed)
@@ -128,6 +131,15 @@ class ALTTCOBatchEnv:
         # i.e. tile center can be up to +49 px below player y and -11 px above player y -> row offsets [-2, +7]
         self._fp_dr, self._fp_dc = _make_offsets(-2, 7, -4, 4, self.device)
         self._obs_dr, self._obs_dc = _make_offsets(-OBS_HALF, OBS_HALF, -OBS_HALF, OBS_HALF, self.device)
+        if self.wide_view:
+            w_rs = torch.arange(-32, 33, 2, dtype=torch.long, device=self.device)
+            w_cs = torch.arange(-32, 33, 2, dtype=torch.long, device=self.device)
+            wgr, wgc = torch.meshgrid(w_rs, w_cs, indexing="ij")
+            self._wide_dr = wgr.reshape(-1)
+            self._wide_dc = wgc.reshape(-1)
+        else:
+            self._wide_dr = None
+            self._wide_dc = None
         self._batch_idx = torch.arange(self.B, dtype=torch.long, device=self.device)
 
         # Timestamp-based dynamic tile timers: (B, H, W) float32 on device (zero full-grid decrements!)
@@ -386,7 +398,7 @@ class ALTTCOBatchEnv:
         if k == 0:
             if return_only_masked:
                 return (
-                    torch.zeros((0, OBS_CHANNELS, OBS_WINDOW, OBS_WINDOW), dtype=torch.float32, device=self.device),
+                    torch.zeros((0, self.obs_channels, OBS_WINDOW, OBS_WINDOW), dtype=torch.float32, device=self.device),
                     torch.zeros((0, PROP_DIM), dtype=torch.float32, device=self.device),
                 )
             return self.build_obs()
@@ -577,12 +589,19 @@ class ALTTCOBatchEnv:
             & (self.y[:, None] + hh - eps > ty0_e)
             & (self.y[:, None] - hh + eps < ty1_e)
         )
-        # Unconditional embedded-tile ejection (zero CPU sync!)
+        # Minimum-vertical-translation embedded-tile ejection (S1: no ceiling-elevator exploit, zero CPU sync!)
         emb_any = emb_ov.any(dim=1)
-        eject_y = torch.where(emb_ov, ty0_e, torch.full_like(ty0_e, big)).min(dim=1).values - hh
-        self.y = torch.where(emb_any, eject_y, self.y)
-        self.vy = torch.where(emb_any & (self.vy > 0.0), torch.zeros_like(self.vy), self.vy)
-        self.on_floor = self.on_floor | emb_any
+        min_ty0_e = torch.where(emb_ov, ty0_e, torch.full_like(ty0_e, big)).min(dim=1).values
+        max_ty1_e = torch.where(emb_ov, ty1_e, torch.full_like(ty1_e, -big)).max(dim=1).values
+        pen_up = (self.y + hh) - min_ty0_e
+        pen_down = max_ty1_e - (self.y - hh)
+        push_up = emb_any & (pen_up <= pen_down)
+        push_down = emb_any & (pen_down < pen_up)
+        self.y = torch.where(push_up, min_ty0_e - hh, self.y)
+        self.y = torch.where(push_down, max_ty1_e + hh, self.y)
+        self.vy = torch.where(push_up & (self.vy > 0.0), torch.zeros_like(self.vy), self.vy)
+        self.vy = torch.where(push_down & (self.vy < 0.0), torch.zeros_like(self.vy), self.vy)
+        self.on_floor = self.on_floor | push_up
         _ = b_idx
 
     def _trigger_freeze(self, mask: torch.Tensor) -> None:
@@ -848,7 +867,7 @@ class ALTTCOBatchEnv:
             out_b = int(ids.numel())
             if out_b == 0:
                 return (
-                    torch.zeros((0, OBS_CHANNELS, OBS_WINDOW, OBS_WINDOW), dtype=torch.float32, device=self.device),
+                    torch.zeros((0, self.obs_channels, OBS_WINDOW, OBS_WINDOW), dtype=torch.float32, device=self.device),
                     torch.zeros((0, PROP_DIM), dtype=torch.float32, device=self.device),
                 )
             px, py = self.x[ids], self.y[ids]
@@ -906,20 +925,34 @@ class ALTTCOBatchEnv:
         freezer = self.levels.freezer_mask[b_idx, rc, cc_c] & valid
         goal = self.levels.goal_mask[b_idx, rc, cc_c] & valid & (~inf[:, None])
 
-        spatial = torch.stack(
-            [
-                solid.float(),
-                water.float(),
-                w_timer,
-                cloud.float(),
-                c_state,
-                sp_ready,
-                fp_zone.float(),
-                freezer.float(),
-                goal.float(),
-            ],
-            dim=1,
-        ).reshape(out_b, OBS_CHANNELS, OBS_WINDOW, OBS_WINDOW)
+        channels_list = [
+            solid.float(),
+            water.float(),
+            w_timer,
+            cloud.float(),
+            c_state,
+            sp_ready,
+            fp_zone.float(),
+            freezer.float(),
+            goal.float(),
+        ]
+        if self.wide_view and self._wide_dr is not None and self._wide_dc is not None:
+            # 2x-downsampled 65x65 solid-only view (max-pool over 2x2 tile blocks so 1-tile ledges stay visible)
+            w_any = torch.zeros((out_b, self._wide_dr.shape[0]), dtype=torch.bool, device=self.device)
+            for d_r, d_c in ((0, 0), (0, 1), (1, 0), (1, 1)):
+                wrr = cgy[:, None] + self._wide_dr[None, :] + d_r
+                wcc = cgx[:, None] + self._wide_dc[None, :] + d_c
+                wwx = (wcc + min_cx[:, None]).float() * TILE_SIZE + TILE_SIZE * 0.5
+                wwy = (wrr + min_cy[:, None]).float() * TILE_SIZE + TILE_SIZE * 0.5
+                woob = (wwx <= wb[:, 0:1]) | (wwx >= wb[:, 1:2]) | (wwy >= wb[:, 2:3])
+                wval = (wrr >= 0) & (wrr < heights[:, None]) & (wcc >= 0) & (wcc < widths[:, None])
+                wrc = torch.clamp(wrr, 0, self.H - 1)
+                wccc = torch.clamp(wcc, 0, self.W - 1)
+                wb_idx = b_sel[:, None].expand_as(wrc)
+                w_any = w_any | (self.levels.solid_mask[wb_idx, wrc, wccc] & wval) | woob
+            channels_list.append(w_any.float())
+
+        spatial = torch.stack(channels_list, dim=1).reshape(out_b, self.obs_channels, OBS_WINDOW, OBS_WINDOW)
 
         frac_x = (px - torch.floor(px / TILE_SIZE) * TILE_SIZE) / TILE_SIZE
         frac_y = (py - torch.floor(py / TILE_SIZE) * TILE_SIZE) / TILE_SIZE

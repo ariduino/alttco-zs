@@ -168,11 +168,11 @@ def _recv_json_line(conn: socket.socket, buf: bytearray) -> dict[str, Any]:
 
 def eval_official_godot(
     checkpoint_path: Path,
-    max_seconds: float = 120.0,
+    max_seconds: float = 180.0,
     device: str = "cpu",
     deterministic: bool = True,
     save_report: bool = True,
-    timeout_s: float = 180.0,
+    timeout_s: float = 240.0,
 ) -> dict[str, Any]:
     """Run checkpoint live from Frame 0 inside real headless Godot."""
     ensure_dirs()
@@ -281,7 +281,7 @@ def eval_official_godot(
         "sim_official_progress_pct": meta.get("sim_official_progress_pct"),
         "sim_official_time_s": meta.get("sim_official_time_s"),
         "sim_official_completed": meta.get("sim_official_completed"),
-        "trajectory": traj[-400:],
+        "trajectory": traj,
         "actions": actions_log,
     }
 

@@ -63,6 +63,10 @@
   <div style="margin-top:8px;font-size:12px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
     <span id="procPill" class="badge">IDLE</span>
     <span id="procDetail" style="color:var(--muted);">No active heartbeat</span>
+    <span id="sessionCountdown" style="font-size:11px;color:var(--accent);font-weight:600;display:none;"></span>
+  </div>
+  <div id="sessionProgWrap" style="display:none;width:100%;height:4px;background:#1e293b;border-radius:99px;overflow:hidden;margin-top:6px;">
+    <div id="sessionProgFill" style="height:100%;width:0%;background:var(--accent);transition:width 200ms linear;"></div>
   </div>
 </header>
 
@@ -70,15 +74,17 @@
   <div class="card"><div class="label">Physics FPS</div><div class="value" id="mFps">—</div><div class="sub" id="mMfCu">Est. — M frames/CU</div></div>
   <div class="card"><div class="label">Total Physics Frames</div><div class="value" id="mFrames">0</div><div class="sub" id="mUpdate">Update —</div></div>
   <div class="card"><div class="label">Frontier Tier</div><div class="value" id="mTier">T1</div><div class="sub" id="mRamp">Speed ramp: 0%</div></div>
-  <div class="card"><div class="label">Val Win Rate (50)</div><div class="value" id="mValWr">—</div><div class="sub" id="mValProg">Mean prog: —</div></div>
+  <div class="card"><div class="label">Val Win Rate (128)</div><div class="value" id="mValWr">—</div><div class="sub" id="mValProg">Mean prog: —</div></div>
   <div class="card"><div class="label">Sim Official PB</div><div class="value" id="mSimPb">—</div><div class="sub" id="mSimSub">Held-out level.tscn</div></div>
   <div class="card"><div class="label">Policy Entropy</div><div class="value" id="mEnt">—</div><div class="sub" id="mDevice">Device: —</div></div>
   <div class="card"><div class="label">Memory (VRAM)</div><div class="value" id="mVram">—</div><div class="sub" id="mRam">RAM: —</div></div>
+  <div class="card"><div class="label">GPU Utilization</div><div class="value" id="mGpu">—</div><div class="sub" id="mGpuSub">—</div></div>
   <div class="card"><div class="label">CPU Usage</div><div class="value" id="mCpu">—</div><div class="sub" id="mCpuSub">—</div></div>
+  <div class="card"><div class="label">PPO Health</div><div class="value" id="mPpoHealth" style="font-size:15px;">—</div><div class="sub" id="mPpoHealthSub">KL / clip / EV / fall</div></div>
 </section>
 
 <div class="card chart-card">
-  <div class="label">CPU Utilization % (incl. procgen workers)</div>
+  <div class="label">GPU &amp; CPU Utilization % (GPU cyan · CPU gold)</div>
   <canvas id="cCpu" class="chart" width="420" height="170"></canvas>
 </div>
 
@@ -118,6 +124,37 @@ const STATUS_BASE = 'https://raw.githubusercontent.com/ariduino/alttco-zs/runs-s
 const STATUS_URL = `${STATUS_BASE}/status.json`;
 const REFRESH_SECONDS = 60;
 let countdown = REFRESH_SECONDS;
+let sessionActive = false, sessionStartTs = null, sessionEndTs = null;
+
+function fmtRemaining(sec) {
+  const s = Math.max(0, Math.floor(sec));
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
+  return h > 0 ? `~${h}h ${m}m left` : `~${m}m ${String(r).padStart(2, '0')}s left`;
+}
+
+function updateSessionCountdown() {
+  const cdEl = document.getElementById('sessionCountdown');
+  const wrapEl = document.getElementById('sessionProgWrap');
+  const fillEl = document.getElementById('sessionProgFill');
+  if (!cdEl || !wrapEl || !fillEl) return;
+  if (!sessionActive || !sessionEndTs) {
+    cdEl.style.display = 'none';
+    wrapEl.style.display = 'none';
+    return;
+  }
+  const now = Date.now() / 1000;
+  const rem = Math.max(0, sessionEndTs - now);
+  const endStr = new Date(sessionEndTs * 1000).toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'});
+  cdEl.textContent = `${fmtRemaining(rem)} · ends ${endStr}`;
+  cdEl.style.display = 'inline';
+  if (sessionStartTs && sessionEndTs > sessionStartTs) {
+    const pct = Math.min(100, Math.max(0, ((now - sessionStartTs) / (sessionEndTs - sessionStartTs)) * 100));
+    fillEl.style.width = `${pct.toFixed(1)}%`;
+    wrapEl.style.display = 'block';
+  } else {
+    wrapEl.style.display = 'none';
+  }
+}
 
 function fmtAge(tsSec) {
   if (!tsSec) return 'no data yet';
@@ -245,6 +282,10 @@ async function refreshData() {
     pill.textContent = (ps.label || ps.state || 'IDLE').toUpperCase();
     pill.style.color = pCol; pill.style.borderColor = pCol; pill.style.background = `${pCol}22`;
     document.getElementById('procDetail').textContent = ps.detail || '—';
+    sessionActive = ps.state !== 'idle' && ps.state !== 'finished' && ps.state !== 'error';
+    sessionStartTs = ps.started_ts ? Number(ps.started_ts) : null;
+    sessionEndTs = ps.expected_end_ts ? Number(ps.expected_end_ts) : null;
+    updateSessionCountdown();
 
     const lat = met.length ? met[met.length - 1] : null;
     const dot = document.getElementById('statusDot');
@@ -278,11 +319,25 @@ async function refreshData() {
         ? (mem.sys_ram_total_gb ? `RAM ${rUsed}/${mem.sys_ram_total_gb}G` : `RAM ${rUsed}G`)
         : 'RAM —';
     }
+    const gpu = ps.gpu || lat;
+    if (gpu && (gpu.gpu_util_pct !== undefined || gpu.gpu_power_w !== undefined || gpu.gpu_temp_c !== undefined)) {
+      document.getElementById('mGpu').textContent = gpu.gpu_util_pct !== undefined ? `${gpu.gpu_util_pct}%` : '—';
+      const pTxt = gpu.gpu_power_w !== undefined ? `${gpu.gpu_power_w}W` : '';
+      const tTxt = gpu.gpu_temp_c !== undefined ? `${gpu.gpu_temp_c}°C` : '';
+      document.getElementById('mGpuSub').textContent = [pTxt, tTxt].filter(Boolean).join(' · ') || '—';
+    }
     const cpu = ps.cpu || lat;
     if (cpu && (cpu.cpu_util_pct !== undefined || cpu.cpu_load_1m !== undefined)) {
       document.getElementById('mCpu').textContent = cpu.cpu_util_pct !== undefined ? `${cpu.cpu_util_pct}%` : '—';
       const coresStr = cpu.cpu_cores ? ` / ${cpu.cpu_cores}c` : '';
       document.getElementById('mCpuSub').textContent = cpu.cpu_load_1m !== undefined ? `load ${cpu.cpu_load_1m}${coresStr}` : '—';
+    }
+    if (lat && lat.approx_kl !== undefined) {
+      document.getElementById('mPpoHealth').textContent = `KL ${Number(lat.approx_kl).toFixed(4)}`;
+      const cf = lat.clipfrac !== undefined ? `clip ${(Number(lat.clipfrac) * 100).toFixed(1)}%` : '';
+      const ev = lat.explained_variance !== undefined ? `EV ${Number(lat.explained_variance).toFixed(2)}` : '';
+      const fl = lat.fall_rate !== null && lat.fall_rate !== undefined ? `fall ${(Number(lat.fall_rate) * 100).toFixed(0)}%` : '';
+      document.getElementById('mPpoHealthSub').textContent = [cf, ev, fl].filter(Boolean).join(' · ');
     }
 
     let bestScore = -1, bestRow = null;
@@ -293,7 +348,12 @@ async function refreshData() {
     }
     if (bestRow) {
       document.getElementById('mSimPb').textContent = bestRow.sim_official_completed ? `${bestRow.sim_official_time_s}s` : `${bestRow.sim_official_progress_pct}%`;
-      document.getElementById('mSimSub').textContent = bestRow.sim_official_completed ? 'CLEARED (in-sim)' : `Update ${bestRow.update}`;
+      if (bestRow.sim_official_median_pct !== undefined) {
+        const p50 = bestRow.sim_official_reach_probs && bestRow.sim_official_reach_probs['50'] !== undefined ? ` · P50t ${(bestRow.sim_official_reach_probs['50'] * 100).toFixed(0)}%` : '';
+        document.getElementById('mSimSub').textContent = `med ${bestRow.sim_official_median_pct}% / best ${bestRow.sim_official_best_pct}%${p50}`;
+      } else {
+        document.getElementById('mSimSub').textContent = bestRow.sim_official_completed ? 'CLEARED (in-sim)' : `Update ${bestRow.update}`;
+      }
     }
 
     const evalRows = dedupeByUpdate(met.filter(r => r.val_overall_win_rate !== undefined));
@@ -303,7 +363,8 @@ async function refreshData() {
       document.getElementById('mValProg').textContent = `Mean prog: ${lastE.val_overall_mean_prog_pct}%`;
       const ab = document.getElementById('archBody');
       ab.textContent = '';
-      const arches = lastE.archetype_win_rates || {};
+      const hasChunkCross = lastE.archetype_chunk_cross_rates && Object.keys(lastE.archetype_chunk_cross_rates).length > 0;
+      const arches = hasChunkCross ? lastE.archetype_chunk_cross_rates : (lastE.archetype_win_rates || {});
       const keys = Object.keys(arches).sort();
       if (!keys.length) {
         const tr = document.createElement('tr'), td = document.createElement('td');
@@ -336,7 +397,11 @@ async function refreshData() {
       {color: '#22c55e', pts: memRam.pts}
     ], maxMem * 1.15, 'G', {minX: 0, maxX: fpsSeries.maxX, breaks: fpsSeries.breaks, labels: fpsSeries.labels});
     const cpuSeries = buildChronoSeries(met, r => r.cpu_util_pct !== undefined ? Number(r.cpu_util_pct) : null);
-    drawChart('cCpu', [{color: '#facc15', pts: cpuSeries.pts}], 100, '%', {minX: 0, maxX: fpsSeries.maxX, breaks: fpsSeries.breaks, labels: fpsSeries.labels});
+    const gpuSeries = buildChronoSeries(met, r => r.gpu_util_pct !== undefined ? Number(r.gpu_util_pct) : null);
+    drawChart('cCpu', [
+      {color: '#38bdf8', pts: gpuSeries.pts},
+      {color: '#facc15', pts: cpuSeries.pts}
+    ], 100, '%', {minX: 0, maxX: fpsSeries.maxX, breaks: fpsSeries.breaks, labels: fpsSeries.labels});
   } catch (err) {
     document.getElementById('statusDot').className = 'dot offline';
     document.getElementById('freshTxt').textContent = 'Could not fetch runs-sync';
@@ -354,6 +419,7 @@ setInterval(() => {
   countdown -= 1;
   if (countdown <= 0) { countdown = REFRESH_SECONDS; refreshData(); }
   document.getElementById('cdTxt').textContent = String(countdown);
+  updateSessionCountdown();
 }, 1000);
 </script>
 </body>

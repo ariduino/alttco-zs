@@ -38,6 +38,7 @@ class LevelSpec:
     chunk_ys: list[float] = field(default_factory=list)  # ascending world y boundaries (top->bottom) or descending
     infinite: bool = False
     name: str = "level"
+    par_steps: float | None = None
 
     @property
     def height(self) -> int:
@@ -63,12 +64,12 @@ class LevelSpec:
                 chunk_ys=[float(v) for v in z["chunk_ys"].tolist()] if "chunk_ys" in z.files else [],
                 infinite=bool(int(z["infinite"])) if "infinite" in z.files else False,
                 name=name or path.stem,
+                par_steps=float(z["par_steps"]) if "par_steps" in z.files else None,
             )
 
     def to_npz(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        np.savez_compressed(
-            path,
+        save_kw = dict(
             solid=self.solid.astype(np.bool_),
             special=self.special.astype(np.uint8),
             min_cx=np.int32(self.min_cx),
@@ -80,6 +81,29 @@ class LevelSpec:
             chunk_ys=np.array(self.chunk_ys, dtype=np.float32),
             infinite=np.int32(1 if self.infinite else 0),
         )
+        if self.par_steps is not None:
+            save_kw["par_steps"] = np.float32(self.par_steps)
+        np.savez_compressed(path, **save_kw)
+
+
+def spec_climb_tiles(spec: LevelSpec) -> float:
+    """Vertical climb in tiles from spawn to goal center (minimum 1.0)."""
+    goal_y = 0.5 * (float(spec.goal_rect[1]) + float(spec.goal_rect[3]))
+    return max(1.0, (float(spec.spawn_xy[1]) - goal_y) / float(TILE_SIZE))
+
+
+def compute_horizon_steps(
+    climb_tiles: float,
+    steps_per_tile: float = 30.0,
+    freeze_allowance_steps: float = 150.0,
+    freeze_period_steps: float = 600.0,
+    mult: float = 1.0,
+    min_steps: int = 30,
+) -> int:
+    """Height-proportional decision-step budget (~2x official pace + freeze-cycle allowance)."""
+    base = max(1.0, float(climb_tiles)) * float(steps_per_tile)
+    freeze_extra = (base / float(freeze_period_steps)) * float(freeze_allowance_steps)
+    return max(int(min_steps), int(round((base + freeze_extra) * float(mult))))
 
 
 def _compute_fireplace_zone_mask(special: np.ndarray) -> np.ndarray:

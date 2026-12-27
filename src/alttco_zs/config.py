@@ -22,6 +22,7 @@ GAME_EVAL_DIR = WORK_DIR / "game_eval"
 DATA_DIR = PROJECT_ROOT / "data"
 OFFICIAL_LEVEL_PATH = DATA_DIR / "official_level.npz"
 VAL_SUITE_PATH = DATA_DIR / "val_suite.npz"
+VAL_OOD_PATH = DATA_DIR / "val_ood.npz"
 
 CHECKPOINTS_DIR = Path(os.environ.get("ALTTCO_ZS_CHECKPOINTS_DIR", str(PROJECT_ROOT / "checkpoints"))).resolve()
 RUNS_DIR = Path(os.environ.get("ALTTCO_ZS_RUNS_DIR", str(PROJECT_ROOT / "runs"))).resolve()

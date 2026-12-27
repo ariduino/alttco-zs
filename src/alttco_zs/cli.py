@@ -16,6 +16,7 @@ from .config import (
     GODOT_BIN,
     OFFICIAL_LEVEL_PATH,
     PROJECT_ROOT,
+    VAL_OOD_PATH,
     VAL_SUITE_PATH,
 )
 
@@ -51,11 +52,20 @@ def cmd_export_official() -> None:
 
 @app.command("build-val-suite")
 def cmd_build_val_suite(seed: int = 999991) -> None:
-    """Generate and freeze 50 unseen validation towers into data/val_suite.npz."""
+    """Generate and freeze 128 unseen validation towers (32/tier) into data/val_suite.npz."""
     from .procgen.generator import build_val_suite
 
     specs = build_val_suite(VAL_SUITE_PATH, seed=seed)
     console.print(f"[green]Saved[/green] {len(specs)} unseen towers to {VAL_SUITE_PATH}")
+
+
+@app.command("build-val-ood")
+def cmd_build_val_ood(seed: int = 888883, num_procgen: int = 24) -> None:
+    """Generate and freeze OOD validation suite (variants + hand-crafted towers) into data/val_ood.npz."""
+    from .procgen.generator import build_ood_val_suite
+
+    specs = build_ood_val_suite(VAL_OOD_PATH, seed=seed, num_procgen=num_procgen)
+    console.print(f"[green]Saved[/green] {len(specs)} OOD towers to {VAL_OOD_PATH}")
 
 
 @app.command("inspect-chunks")
@@ -89,7 +99,7 @@ def train(
     async_procgen: bool = True,
     no_async_procgen: bool = False,
     compile_mode: str = "",
-    eval_stall_patience_s: float = 25.0,
+    eval_stall_patience_s: float = 0.0,
     resume: str = "",
     seed: int = 42,
     max_minutes: float = 0.0,
@@ -147,7 +157,7 @@ def cmd_eval_sim(
 @app.command("eval-godot")
 def cmd_eval_godot(
     checkpoint: Path = CHECKPOINTS_DIR / "latest.pt",
-    max_seconds: float = 60.0,
+    max_seconds: float = 180.0,
 ) -> None:
     """Run authentic Frame-0 zero-shot evaluation inside real headless Godot."""
     from .eval.godot_eval import eval_official_godot
@@ -180,12 +190,15 @@ def bench(
     updates: int = 5,
     compile_mode: str = "",
     sp_buf_dtype: str = "auto",
+    stride2_stem: bool = False,
+    small_cnn: bool = False,
 ) -> None:
-    """Benchmark v2 training throughput in a temp dir and estimate M frames / Colab CU."""
+    """Benchmark v5 training throughput in a temp dir and estimate M frames / Colab CU."""
     import tempfile
 
     from .train.ppo import TrainConfig, train_ppo
 
+    widths = (16, 32, 32) if small_cnn else (32, 64, 64)
     with tempfile.TemporaryDirectory(prefix="alttco_zs_bench_") as td:
         td_path = Path(td)
         cfg = TrainConfig(
@@ -200,6 +213,8 @@ def bench(
             async_procgen=True,
             compile_mode=compile_mode,
             sp_buf_dtype=sp_buf_dtype,
+            stride2_stem=stride2_stem,
+            cnn_widths=widths,
             checkpoints_dir=str(td_path / "ckpt"),
             metrics_path=str(td_path / "metrics.jsonl"),
             status_path=str(td_path / "status.json"),
@@ -229,18 +244,22 @@ def bench(
 def cmd_colab_run(
     minutes: float = 60.0,
     eval_every: int = 40,
+    val_eval_every: int = 80,
     sync_every: int = 20,
     sync_interval_minutes: float = 10.0,
+    fresh_start: bool = False,
     device: str = "cuda",
 ) -> None:
-    """Run a zero-maintenance v2 Colab training session (GPU sizing, preflight, sync)."""
+    """Run a zero-maintenance v5 Colab training session (GPU sizing, preflight, sync)."""
     from .colab_runner import run_colab_session
 
     run_colab_session(
         minutes=minutes,
         eval_every=eval_every,
+        val_eval_every=val_eval_every,
         sync_every=sync_every,
         sync_interval_minutes=sync_interval_minutes,
+        fresh_start=fresh_start,
         device=device,
     )
 

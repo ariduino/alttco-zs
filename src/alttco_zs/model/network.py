@@ -27,10 +27,14 @@ class _ResBlock(nn.Module):
 
 
 class _ConvSequence(nn.Module):
-    def __init__(self, in_ch: int, out_ch: int) -> None:
+    def __init__(self, in_ch: int, out_ch: int, stride2_stem: bool = False) -> None:
         super().__init__()
-        self.conv = nn.Conv2d(in_ch, out_ch, kernel_size=3, padding=1)
-        self.pool = nn.MaxPool2d(kernel_size=3, stride=2, padding=1)
+        if stride2_stem:
+            self.conv = nn.Conv2d(in_ch, out_ch, kernel_size=3, stride=2, padding=1)
+            self.pool: nn.Module = nn.Identity()
+        else:
+            self.conv = nn.Conv2d(in_ch, out_ch, kernel_size=3, padding=1)
+            self.pool = nn.MaxPool2d(kernel_size=3, stride=2, padding=1)
         self.res1 = _ResBlock(out_ch)
         self.res2 = _ResBlock(out_ch)
 
@@ -43,7 +47,7 @@ class _ConvSequence(nn.Module):
 
 
 class IMPALAGRUActorCritic(nn.Module):
-    """Pure sight-reading policy: (9, 33, 33) spatial + (18,) prop -> 256-dim GRU -> actor/critic."""
+    """Pure sight-reading policy: (C, 33, 33) spatial + (18,) prop -> GRU -> actor/critic (+ optional aux heads)."""
 
     def __init__(
         self,
@@ -52,6 +56,9 @@ class IMPALAGRUActorCritic(nn.Module):
         num_actions: int = NUM_ACTIONS,
         gru_hidden: int = 256,
         cnn_widths: tuple[int, int, int] = (32, 64, 64),
+        stride2_stem: bool = False,
+        enable_aux_heads: bool = False,
+        aux_dist_bins: int = 16,
     ) -> None:
         super().__init__()
         self.in_channels = in_channels
@@ -59,12 +66,15 @@ class IMPALAGRUActorCritic(nn.Module):
         self.num_actions = num_actions
         self.gru_hidden = gru_hidden
         self.cnn_widths = cnn_widths
+        self.stride2_stem = bool(stride2_stem)
+        self.enable_aux_heads = bool(enable_aux_heads)
+        self.aux_dist_bins = int(aux_dist_bins)
 
         c1, c2, c3 = cnn_widths
         self.cnn = nn.Sequential(
-            _ConvSequence(in_channels, c1),  # 33 -> 17
-            _ConvSequence(c1, c2),           # 17 -> 9
-            _ConvSequence(c2, c3),           # 9 -> 5
+            _ConvSequence(in_channels, c1, stride2_stem=self.stride2_stem),  # 33 -> 17
+            _ConvSequence(c1, c2),                                           # 17 -> 9
+            _ConvSequence(c2, c3),                                           # 9 -> 5
             nn.ReLU(),
         )
         # Dynamically infer flattened CNN feature size for robustness
@@ -91,9 +101,27 @@ class IMPALAGRUActorCritic(nn.Module):
         self.gru = nn.GRU(input_size=gru_hidden, hidden_size=gru_hidden, batch_first=False)
         self.actor = nn.Linear(gru_hidden, num_actions)
         self.critic = nn.Linear(gru_hidden, 1)
+        if self.enable_aux_heads:
+            self.aux_dynamics: nn.Linear | None = nn.Linear(gru_hidden, 3)  # (dx_tiles, dy_tiles, next_on_floor_logit)
+            self.aux_freeze: nn.Linear | None = nn.Linear(gru_hidden, 1)    # on_floor / freeze-landing logit
+            self.aux_rtg_dist: nn.Linear | None = nn.Linear(gru_hidden, self.aux_dist_bins)
+        else:
+            self.aux_dynamics = None
+            self.aux_freeze = None
+            self.aux_rtg_dist = None
         self._channels_last = False
 
         self._init_weights()
+
+    def compile_resblocks(self, mode: str = "default") -> bool:
+        """Attempt torch.compile fusion on CNN ResBlocks (eager fallback if unavailable)."""
+        if not hasattr(torch, "compile"):
+            return False
+        try:
+            self.cnn = torch.compile(self.cnn, mode=mode, dynamic=True)  # type: ignore[assignment]
+            return True
+        except Exception:
+            return False
 
     def enable_channels_last(self, enabled: bool = True) -> None:
         self._channels_last = bool(enabled)
@@ -197,15 +225,17 @@ class IMPALAGRUActorCritic(nn.Module):
         actions_seq: torch.Tensor,
         dones_prev_seq: torch.Tensor,
         h0: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return_aux: bool = False,
+    ) -> tuple[Any, ...]:
         """Evaluate (T, B) sequences with exact per-step GRU done-mask resets.
 
         Args:
-            spatial_seq: (T, B, 9, 33, 33)
+            spatial_seq: (T, B, C, 33, 33)
             prop_seq: (T, B, 18)
             actions_seq: (T, B) long
             dones_prev_seq: (T, B) float (1.0 means previous step finished; reset h before step t)
             h0: (1, B, H) initial hidden state before t=0
+            return_aux: when True, append auxiliary predictions dict as 4th element
         """
         t_len, b_sz = actions_seq.shape
         # Encode all (T * B) observations in one batched CNN+MLP pass for max GPU speed
@@ -256,7 +286,16 @@ class IMPALAGRUActorCritic(nn.Module):
         dist = torch.distributions.Categorical(logits=logits)
         log_probs = dist.log_prob(actions_seq)
         entropy = dist.entropy()
-        return log_probs, values, entropy
+        if not return_aux:
+            return log_probs, values, entropy
+        aux: dict[str, torch.Tensor] = {}
+        if self.enable_aux_heads and self.aux_dynamics is not None and self.aux_freeze is not None and self.aux_rtg_dist is not None:
+            aux = {
+                "dynamics": self.aux_dynamics(seq_out),
+                "freeze": self.aux_freeze(seq_out).squeeze(-1),
+                "rtg_logits": self.aux_rtg_dist(seq_out),
+            }
+        return log_probs, values, entropy, aux
 
     def param_count(self) -> int:
         return sum(p.numel() for p in self.parameters())
@@ -268,6 +307,9 @@ class IMPALAGRUActorCritic(nn.Module):
             "num_actions": self.num_actions,
             "gru_hidden": self.gru_hidden,
             "cnn_widths": list(self.cnn_widths),
+            "stride2_stem": self.stride2_stem,
+            "enable_aux_heads": self.enable_aux_heads,
+            "aux_dist_bins": self.aux_dist_bins,
         }
 
 
@@ -307,6 +349,9 @@ def load_checkpoint(
         num_actions=int(cfg.get("num_actions", NUM_ACTIONS)),
         gru_hidden=int(cfg.get("gru_hidden", 256)),
         cnn_widths=tuple(cfg.get("cnn_widths", [32, 64, 64])),  # type: ignore[arg-type]
+        stride2_stem=bool(cfg.get("stride2_stem", False)),
+        enable_aux_heads=bool(cfg.get("enable_aux_heads", False)),
+        aux_dist_bins=int(cfg.get("aux_dist_bins", 16)),
     ).to(device)
     model.load_state_dict(payload["model_state"])
     return model, payload

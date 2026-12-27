@@ -25,46 +25,56 @@ class PreflightError(RuntimeError):
     """Raised when GH_TOKEN fails the preflight write-access check before training."""
 
 
-def select_cuda_hparams(vram_gb: float, gpu_name: str = "") -> dict[str, Any]:
-    """Select VRAM-safe v4 rollout/minibatch/procgen settings maximizing Colab GPU + High-RAM."""
+def auto_procgen_workers(cpu_count: int | None = None, min_workers: int = 4, max_workers: int = 8) -> int:
+    """Scale async procgen worker processes from CPU cores (e.g. 6 on 12-core Colab L4)."""
+    cores = int(cpu_count if cpu_count is not None else (os.cpu_count() or 4))
+    return min(max_workers, max(min_workers, cores // 2))
+
+
+def select_cuda_hparams(vram_gb: float, gpu_name: str = "", cpu_count: int | None = None) -> dict[str, Any]:
+    """Select VRAM-safe v5 rollout/minibatch/procgen settings (48-64 MB, auto workers, 40/80 eval cadence)."""
     if vram_gb >= 35.0:
         return {
             "gpu_name": gpu_name,
             "vram_gb": round(float(vram_gb), 1),
             "num_envs": 8192,
-            "max_frames_per_mb": 32768,
+            "max_frames_per_mb": 8192,
             "ppo_epochs": 1,
             "compile_mode": "default",
-            "procgen_workers": 4,
-            "eval_every": 20,
+            "procgen_workers": auto_procgen_workers(cpu_count, min_workers=4, max_workers=8),
+            "eval_every": 40,
+            "val_eval_every": 80,
         }
     if vram_gb >= 20.0:
-        # L4 22.5 GB High-RAM: saturate Tensor Cores with ppo_epochs=1, channels_last, fused Adam
+        # L4 22.5 GB High-RAM: 64 minibatches x 4096 frames (4x Adam steps vs v4) + auto workers
         return {
             "gpu_name": gpu_name,
             "vram_gb": round(float(vram_gb), 1),
             "num_envs": 4096,
-            "max_frames_per_mb": 16384,
+            "max_frames_per_mb": 4096,
             "ppo_epochs": 1,
             "compile_mode": "default",
-            "procgen_workers": 4,
-            "eval_every": 20,
+            "procgen_workers": auto_procgen_workers(cpu_count, min_workers=4, max_workers=8),
+            "eval_every": 40,
+            "val_eval_every": 80,
         }
     return {
         "gpu_name": gpu_name,
         "vram_gb": round(float(vram_gb), 1),
         "num_envs": 2048,
-        "max_frames_per_mb": 8192,
-        "ppo_epochs": 2,
+        "max_frames_per_mb": 2048,
+        "ppo_epochs": 1,
         "compile_mode": "default",
-        "procgen_workers": 2,
-        "eval_every": 30,
+        "procgen_workers": auto_procgen_workers(cpu_count, min_workers=2, max_workers=6),
+        "eval_every": 40,
+        "val_eval_every": 80,
     }
 
 
 def run_colab_session(
     minutes: float = 60.0,
     eval_every: int | None = None,
+    val_eval_every: int | None = None,
     ppo_epochs: int | None = None,
     sync_every: int = 20,
     sync_interval_minutes: float = 10.0,
@@ -73,13 +83,16 @@ def run_colab_session(
     max_frames_per_mb: int | None = None,
     compile_mode: str | None = None,
     procgen_workers: int | None = None,
+    fresh_start: bool = False,
+    eval_official_rollouts: int = 16,
+    target_kl: float = 0.015,
     device: str = "cuda",
     checkpoints_dir: Path = CHECKPOINTS_DIR,
     metrics_path: Path = METRICS_PATH,
     status_path: Path = STATUS_PATH,
     repo_root: Path = PROJECT_ROOT,
 ) -> dict[str, Any]:
-    """Run a self-contained v4 training session with pull, preflight, 30s live status+metrics, and final sync."""
+    """Run a self-contained v5 training session with pull, preflight, 30s live status+metrics, and final sync."""
     if device == "cuda":
         assert torch.cuda.is_available(), "Enable a GPU runtime (T4 / L4 / A100) in Colab!"
         gpu_name = torch.cuda.get_device_name(0)
@@ -91,10 +104,11 @@ def run_colab_session(
             "vram_gb": 0.0,
             "num_envs": 128,
             "max_frames_per_mb": 4096,
-            "ppo_epochs": 2,
+            "ppo_epochs": 1,
             "compile_mode": "",
             "procgen_workers": 0,
-            "eval_every": 20,
+            "eval_every": 40,
+            "val_eval_every": 80,
         }
 
     use_num_envs = int(num_envs if num_envs is not None else hparams["num_envs"])
@@ -102,6 +116,7 @@ def run_colab_session(
     use_compile = str(compile_mode if compile_mode is not None else hparams["compile_mode"])
     use_workers = int(procgen_workers if procgen_workers is not None else hparams["procgen_workers"])
     use_eval_every = int(eval_every if eval_every is not None else hparams["eval_every"])
+    use_val_eval_every = int(val_eval_every if val_eval_every is not None else hparams["val_eval_every"])
     use_ppo_epochs = int(ppo_epochs if ppo_epochs is not None else hparams["ppo_epochs"])
     hparams.update(
         {
@@ -111,13 +126,15 @@ def run_colab_session(
             "compile_mode": use_compile,
             "procgen_workers": use_workers,
             "eval_every": use_eval_every,
+            "val_eval_every": use_val_eval_every,
         }
     )
 
     print(
         f"Hardware: {hparams['gpu_name']} ({hparams['vram_gb']:.1f} GB VRAM) -> "
         f"NUM_ENVS={use_num_envs}, MAX_FRAMES_MB={use_max_mb}, ppo_epochs={use_ppo_epochs}, "
-        f"compile={use_compile or 'off'}, procgen_workers={use_workers}",
+        f"compile={use_compile or 'off'}, procgen_workers={use_workers}, "
+        f"eval={use_eval_every}/{use_val_eval_every}, fresh={fresh_start}",
         flush=True,
     )
 
@@ -161,7 +178,7 @@ def run_colab_session(
     tracker.set_state(
         "starting",
         "Starting",
-        detail=f"Launching v4 ({use_num_envs} envs, ep={use_ppo_epochs}, {use_workers} workers)",
+        detail=f"Launching v5 ({use_num_envs} envs, mb={use_max_mb}, {use_workers} workers)",
         force_heartbeat=True,
     )
 
@@ -172,12 +189,17 @@ def run_colab_session(
         rollout_len=64,
         max_frames_per_mb=use_max_mb,
         ppo_epochs=use_ppo_epochs,
+        target_kl=target_kl,
         channels_last=True,
         total_updates=10000,
         max_duration_seconds=minutes * 60.0,
         eval_every=use_eval_every,
+        val_eval_every=use_val_eval_every,
         eval_official_max_seconds=180.0,
-        eval_stall_patience_s=25.0,
+        eval_official_rollouts=eval_official_rollouts,
+        eval_stall_patience_s=0.0,
+        save_official_pb_ckpt=False,
+        curriculum_mode="mid_tower",
         save_every=20,
         sync_every=sync_every if has_token else 0,
         sync_interval_minutes=sync_interval_minutes if has_token else 0.0,
@@ -189,7 +211,7 @@ def run_colab_session(
         compile_mode=use_compile,
         stagger_initial_timeouts=True,
         episode_timeout_jitter=0.15,
-        resume_path=str(latest) if latest.exists() else None,
+        resume_path=None if fresh_start else (str(latest) if latest.exists() else None),
         use_amp=True,
         checkpoints_dir=str(checkpoints_dir),
         metrics_path=str(metrics_path),
@@ -240,19 +262,23 @@ def run_colab_session(
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="Zero-maintenance Colab runner for alttco-zs v3")
+    parser = argparse.ArgumentParser(description="Zero-maintenance Colab runner for alttco-zs v5")
     parser.add_argument("--minutes", type=float, default=60.0)
     parser.add_argument("--eval-every", type=int, default=None)
+    parser.add_argument("--val-eval-every", type=int, default=None)
     parser.add_argument("--sync-every", type=int, default=20)
     parser.add_argument("--sync-interval-minutes", type=float, default=10.0)
+    parser.add_argument("--fresh-start", action="store_true")
     parser.add_argument("--device", type=str, default="cuda")
     parser.add_argument("--no-require-push", action="store_true")
     args = parser.parse_args(argv)
     run_colab_session(
         minutes=args.minutes,
         eval_every=args.eval_every,
+        val_eval_every=args.val_eval_every,
         sync_every=args.sync_every,
         sync_interval_minutes=args.sync_interval_minutes,
+        fresh_start=args.fresh_start,
         device=args.device,
         require_push_access=not args.no_require_push,
     )

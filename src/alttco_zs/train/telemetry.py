@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import resource
+import subprocess
 import sys
 import threading
 import time
@@ -161,6 +162,43 @@ def collect_cpu_stats() -> dict[str, float | int]:
     return CpuMonitor().sample()
 
 
+def collect_gpu_stats(device: torch.device | str = "cpu") -> dict[str, float]:
+    """Collect CUDA GPU utilization %, power (W), and temperature (C) (<2 ms, zero extra deps)."""
+    dev = torch.device(device)
+    if dev.type != "cuda" or not torch.cuda.is_available():
+        return {}
+    idx = int(dev.index if dev.index is not None else 0)
+    out: dict[str, float] = {}
+    try:
+        res = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=utilization.gpu,power.draw,temperature.gpu",
+                "--format=csv,noheader,nounits",
+                "-i",
+                str(idx),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=True,
+        )
+        line = res.stdout.strip().splitlines()[0]
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) >= 3:
+            out["gpu_util_pct"] = round(float(parts[0]), 1)
+            out["gpu_power_w"] = round(float(parts[1]), 1)
+            out["gpu_temp_c"] = round(float(parts[2]), 1)
+            return out
+    except Exception:
+        pass
+    try:
+        out["gpu_util_pct"] = round(float(torch.cuda.utilization(idx)), 1)
+    except Exception:
+        pass
+    return out
+
+
 class StatusTracker:
     """Atomic local status.json writer with optional non-blocking remote heartbeat publisher."""
 
@@ -224,6 +262,7 @@ class StatusTracker:
         update: int | None = None,
         mem: dict[str, float] | None = None,
         cpu: dict[str, float | int] | None = None,
+        gpu: dict[str, float] | None = None,
         extra: dict[str, Any] | None = None,
         force_heartbeat: bool = False,
     ) -> dict[str, Any]:
@@ -242,6 +281,7 @@ class StatusTracker:
             "expected_end_ts": self.expected_end_ts,
             "mem": mem if mem is not None else collect_memory_stats(self.device),
             "cpu": cpu if cpu is not None else self._cpu_mon.sample(),
+            "gpu": gpu if gpu is not None else collect_gpu_stats(self.device),
         }
         if extra:
             payload.update(extra)
