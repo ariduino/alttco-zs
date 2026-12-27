@@ -27,16 +27,25 @@ def gen_freeform_chunk(
 
     spine: list[tuple[int, int]] = [(cur_r, cur_x)]
     while cur_r > 4:
-        use_spring = tier >= 2 and rng.random() < 0.16 and cur_r >= 10
+        use_spring = (
+            tier >= 2
+            and cur_r < h - 3
+            and cur_r >= 10
+            and bool(solid[cur_r, cur_x])
+            and rng.random() < 0.16
+        )
         if use_spring:
             special[cur_r - 1, cur_x] = TILE_SPRING
             step_up = int(rng.integers(6, 9))
             step_dx = int(rng.integers(-5, 6))
         else:
             step_up = int(rng.integers(3, 5))
-            step_dx = int(rng.integers(-5, 6))
-            if abs(step_dx) < 2:
-                step_dx = 3 if rng.random() < 0.5 else -3
+            s_dir = 1 if rng.random() < 0.5 else -1
+            step_mag = int(rng.integers(4, 7))
+            cand_x = cur_x + s_dir * step_mag
+            if cand_x < 6 or cand_x > w - 7:
+                s_dir *= -1
+            step_dx = s_dir * step_mag
 
         nxt_r = max(1, cur_r - step_up)
         nxt_x = int(max(5, min(w - 6, cur_x + step_dx)))
@@ -72,20 +81,20 @@ def gen_freeform_chunk(
         cur_r = nxt_r
         cur_x = nxt_x
 
-    # Offset solid exit platform horizontally to avoid head-bonks directly under r=1
+    # Offset solid exit platform horizontally by 5 so it never roofs over penultimate ledge
     exit_dir = 1 if cur_x < w // 2 else -1
-    exit_x = int(max(5, min(w - 6, cur_x + exit_dir * 3)))
+    exit_x = int(max(5, min(w - 6, cur_x + exit_dir * 5)))
     solid[1, max(1, exit_x - 3) : min(w - 1, exit_x + 4)] = True
 
-    # Add randomized distractor/recovery ledges & wide horizontal blocks away from spine headroom
+    # Add randomized distractor/recovery ledges & wide horizontal blocks well clear of spine headroom
     n_extra = int(rng.integers(4, 9))
     for _ in range(n_extra):
         er = int(rng.integers(3, h - 2))
         ex = int(rng.integers(5, w - 6))
         is_wide_block = tier >= 3 and rng.random() < 0.30
         eh = int(rng.integers(5, 8)) if is_wide_block else int(rng.integers(2, 5))
-        # Avoid blocking any spine node's 2-tile headroom
-        too_close = any(abs(sr - er) <= 2 and abs(sc - ex) <= eh + 1 for sr, sc in spine)
+        # Avoid roofing over or blocking any spine node
+        too_close = any(abs(sr - er) <= 4 and abs(sc - ex) <= eh + 4 for sr, sc in spine)
         if not too_close:
             c_lo, c_hi = max(1, ex - eh), min(w - 2, ex + eh)
             solid[er, c_lo : c_hi + 1] = True

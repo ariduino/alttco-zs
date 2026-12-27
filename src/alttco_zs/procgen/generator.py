@@ -13,7 +13,7 @@ from ..sim.level_batch import LevelSpec
 from .archetypes import ARCHETYPE_FNS, allowed_archetypes_for_tier
 from .chunk import Chunk, DEFAULT_TOWER_WIDTH, make_mid_tower_segment, stack_chunks_to_level
 from .freeform import gen_freeform_chunk
-from .verifier import verify_chunk
+from .verifier import verify_chunk, verify_level_playable
 
 DOMAIN_SALTS: dict[str, int] = {
     "train": 1000003,
@@ -130,15 +130,22 @@ class ProceduralTowerGenerator:
             play_w = int(self.rng.integers(self.min_width, self.max_width + 1))
         else:
             play_w = self.width
-        chunks: list[Chunk] = []
-        acc_h = 0
-        entry_range: tuple[int, int] | None = None
-        while acc_h < target_h:
-            ch = self.sample_chunk(tier=tier, entry_x_range=entry_range, width=play_w)
-            chunks.append(ch)
-            acc_h += ch.height_tiles
-            entry_range = ch.exit_x_range
-        return stack_chunks_to_level(chunks, tier=tier, infinite=False, name=name or f"tower_t{tier}")
+        spec: LevelSpec | None = None
+        for _attempt in range(5):
+            chunks: list[Chunk] = []
+            acc_h = 0
+            entry_range: tuple[int, int] | None = None
+            while acc_h < target_h:
+                ch = self.sample_chunk(tier=tier, entry_x_range=entry_range, width=play_w)
+                chunks.append(ch)
+                acc_h += ch.height_tiles
+                entry_range = ch.exit_x_range
+            spec = stack_chunks_to_level(chunks, tier=tier, infinite=False, name=name or f"tower_t{tier}")
+            ok, _ = verify_level_playable(spec)
+            if ok:
+                return spec
+        assert spec is not None
+        return spec
 
     def generate_training_episode(
         self,

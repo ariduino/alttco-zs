@@ -127,20 +127,16 @@ def _gen_platform_climb_raw(
 
     while cur_r > 4:
         step_up = int(rng.integers(3, 5))  # 3-4 tiles (always cleanly jumpable)
-        step_dx = int(rng.integers(4, 7)) * direction
-        nxt_r = max(1, cur_r - step_up)
+        step_dx = int(rng.integers(5, 8)) * direction
+        nxt_r = max(2, cur_r - step_up)
         nxt_x = cur_x + step_dx
         if nxt_x < 7 or nxt_x > w - 8:
             direction *= -1
-            nxt_x = cur_x + int(rng.integers(4, 7)) * direction
+            nxt_x = cur_x + int(rng.integers(5, 8)) * direction
         nxt_x = _clamp_x(nxt_x, 3, w)
         if tier >= 3 and rng.random() < 0.55:
             lw = int(rng.integers(2, 6))  # sparse 2-5 tile micro-ledge
             c0, c1 = _micro_ledge(solid, nxt_r, nxt_x, lw)
-            # Optional low-ceiling overhang offset above edge to encourage short-hops (R2)
-            if rng.random() < 0.30 and nxt_r - 4 >= 2:
-                ov_c = _clamp_x(nxt_x - direction * 2, 2, w)
-                _ledge(solid, nxt_r - 4, ov_c - 1, ov_c + 1)
         else:
             half = int(rng.integers(4, 6)) if tier >= 3 else int(rng.integers(3, 6))
             c0, c1 = max(1, nxt_x - half), min(w - 2, nxt_x + half)
@@ -150,25 +146,28 @@ def _gen_platform_climb_raw(
         # Optional fireplace safe haven on T3+ climb
         if tier >= 3 and rng.random() < 0.16 and nxt_r - 1 >= 1 and bool(solid[nxt_r, nxt_x]) and int(special[nxt_r - 1, nxt_x]) == 0:
             special[nxt_r - 1, nxt_x] = TILE_FIREPLACE
-        # Optional distractor / wide block-around obstacle on T3+ (with freezer shelf for density)
+        # Optional distractor / wide block-around obstacle on T3+ (far off climb spine)
         if tier >= 3 and rng.random() < 0.40 and nxt_r > 4:
             bx = _clamp_x(w - 1 - nxt_x, 6, w)
-            _ledge(solid, min(h - 3, nxt_r + 1), bx - 5, bx + 5, thick=2)
-            _freezer_strip(special, solid, min(h - 3, nxt_r + 1), bx - 5, bx + 5, leave_margin=2, max_len=3)
+            if abs(bx - nxt_x) >= 12:
+                _ledge(solid, min(h - 3, nxt_r + 1), bx - 5, bx + 5, thick=2)
+                _freezer_strip(special, solid, min(h - 3, nxt_r + 1), bx - 5, bx + 5, leave_margin=2, max_len=3)
         elif rng.random() < 0.45:
             alt_x = _clamp_x(w - 1 - nxt_x, 3, w)
-            _ledge(solid, min(h - 2, nxt_r + 1), alt_x - 3, alt_x + 3)
+            if abs(alt_x - nxt_x) >= 12:
+                _ledge(solid, min(h - 2, nxt_r + 1), alt_x - 3, alt_x + 3)
         cur_r = nxt_r
         cur_x = nxt_x
         if rng.random() < 0.35:
             direction *= -1
 
-    # Step up smoothly to exit ledge, offset horizontally to avoid head-bonks directly under r=1
+    # Step up smoothly to exit ledge, offset horizontally by 5 so it never roofs over penultimate ledge
     if cur_r > 4:
-        step_x = _clamp_x(cur_x - direction * 3, 4, w)
+        step_x = _clamp_x(cur_x - direction * 5, 4, w)
         _ledge(solid, max(2, cur_r - 3), step_x - 3, step_x + 3)
         cur_x = step_x
-    exit_x = _clamp_x(cur_x + direction * 3, 4, w)
+    exit_dir = direction if (cur_x + direction * 5 >= 5 and cur_x + direction * 5 <= w - 6) else -direction
+    exit_x = _clamp_x(cur_x + exit_dir * 5, 4, w)
     _ledge(solid, 1, exit_x - 3, exit_x + 3)
     return Chunk(w, h, (cur_x_start - 4, cur_x_start + 4), (exit_x - 3, exit_x + 3), solid, special, tier, "platform_climb")
 
@@ -205,7 +204,7 @@ def _gen_shaft_climb_raw(
     cur_r = h - 4
     side = int(rng.choice([-1, 1]))
     last_side = side
-    while cur_r > 4:
+    while cur_r > 3:
         if side < 0:
             _ledge(solid, cur_r, left_wall + 1, min(right_wall - 2, left_wall + 5))
         else:
@@ -214,8 +213,8 @@ def _gen_shaft_climb_raw(
         cur_r -= int(rng.integers(3, 5))
         side *= -1
 
-    # Place exit ledge offset to opposite side with open top above shaft so player never gets boxed in
-    exit_x = _clamp_x(cx + (-3 if last_side < 0 else 3), 4, w)
+    # Place exit ledge offset outside/opposite top interior ledge so player exits cleanly onto r=1
+    exit_x = _clamp_x(cx + (5 if last_side < 0 else -5), 4, w)
     _clear_box(solid, special, 0, 0, max(1, left_wall - 2), min(w - 2, right_wall + 2))
     _ledge(solid, 1, exit_x - 3, exit_x + 3)
     return Chunk(w, h, (cx - 4, cx + 4), (exit_x - 3, exit_x + 3), solid, special, tier, "shaft_climb")
@@ -261,9 +260,13 @@ def _gen_cloud_puzzle_raw(
     end_x = _clamp_x(end_x, 4, w)
     cur_r = mid_r
     while cur_r > 4:
-        nxt_r = max(1, cur_r - int(rng.integers(3, 5)))
-        step_dx = int(rng.integers(4, 7)) * (-dir_ if rng.random() < 0.4 else dir_)
-        nxt_x = _clamp_x(end_x + step_dx, 4, w)
+        nxt_r = max(2, cur_r - int(rng.integers(3, 5)))
+        step_dir = -dir_ if rng.random() < 0.4 else dir_
+        nxt_x = end_x + step_dir * int(rng.integers(5, 8))
+        if nxt_x < 7 or nxt_x > w - 8:
+            step_dir *= -1
+            nxt_x = end_x + step_dir * int(rng.integers(5, 8))
+        nxt_x = _clamp_x(nxt_x, 4, w)
         if rng.random() < 0.65:
             _special_row(special, nxt_r, nxt_x - 3, nxt_x + 3, TILE_CLOUD)
         else:
@@ -275,13 +278,15 @@ def _gen_cloud_puzzle_raw(
         cur_r = nxt_r
 
     if tier >= 3:
-        # Side solid freezer shelf for official-like density without blocking cloud jump arcs
+        # Side solid freezer shelf well clear of the climb spine
         sx = _clamp_x(w - 1 - end_x, 6, w)
-        sr = max(4, mid_r - 2)
-        _ledge(solid, sr, sx - 5, sx + 5)
-        _freezer_strip(special, solid, sr, sx - 5, sx + 5, leave_margin=2, max_len=3)
+        if abs(sx - end_x) >= 12:
+            sr = max(4, mid_r - 2)
+            _ledge(solid, sr, sx - 5, sx + 5)
+            _freezer_strip(special, solid, sr, sx - 5, sx + 5, leave_margin=2, max_len=3)
 
-    exit_x = _clamp_x(end_x + dir_ * 3, 4, w) if cur_r <= 4 else end_x
+    exit_dir = dir_ if (end_x + dir_ * 5 >= 5 and end_x + dir_ * 5 <= w - 6) else -dir_
+    exit_x = _clamp_x(end_x + exit_dir * 5, 4, w)
     _ledge(solid, 1, exit_x - 3, exit_x + 3)
     return Chunk(w, h, (cur_x - 4, cur_x + 4), (exit_x - 3, exit_x + 3), solid, special, tier, "cloud_puzzle")
 
@@ -306,15 +311,14 @@ def _gen_water_bridge_raw(
     cur_x = _clamp_x(entry_x, 5, w)
     dir_ = 1 if cur_x < w // 2 else -1
 
-    # Start ledge with safety recovery floor underneath + fireplace safe room before water
-    _ledge(solid, h - 1, 2, w - 3)
-    if tier >= 2:
-        special[h - 2, _clamp_x(cur_x - dir_ * 3, 2, w)] = TILE_FIREPLACE
-    # Build water stepping-stone bridge + guaranteed solid alternate ledges nearby
+    # Build water stepping-stone bridge + focused entry/recovery floor (never a full-width wall!)
     r_base = h - 5
     span = int(rng.integers(10, 16))
     tx = _clamp_x(cur_x + dir_ * span, 4, w)
     c0, c1 = min(cur_x, tx), max(cur_x, tx)
+    _ledge(solid, h - 1, max(1, c0 - 5), min(w - 2, c1 + 5))
+    if tier >= 2:
+        special[h - 2, _clamp_x(cur_x - dir_ * 3, 2, w)] = TILE_FIREPLACE
     _special_row(special, r_base, c0, c1, TILE_WATER)
     # Solid 3-tile anchor stepping stones every 5 tiles across the water bridge
     for ac in range(c0 + 2, c1 - 1, 5):
@@ -335,8 +339,13 @@ def _gen_water_bridge_raw(
     cur_r = r_base
     cur_x2 = far_x
     while cur_r > 4:
-        nxt_r = max(1, cur_r - int(rng.integers(3, 5)))
-        nxt_x = _clamp_x(cur_x2 + (-dir_) * int(rng.integers(4, 7)), 4, w)
+        nxt_r = max(2, cur_r - int(rng.integers(3, 5)))
+        step_dir = -dir_
+        nxt_x = cur_x2 + step_dir * int(rng.integers(5, 8))
+        if nxt_x < 7 or nxt_x > w - 8:
+            step_dir *= -1
+            nxt_x = cur_x2 + step_dir * int(rng.integers(5, 8))
+        nxt_x = _clamp_x(nxt_x, 4, w)
         if rng.random() < 0.50:
             _special_row(special, nxt_r, nxt_x - 4, nxt_x + 4, TILE_WATER)
             _ledge(solid, nxt_r, nxt_x - 1, nxt_x + 1)
@@ -349,7 +358,8 @@ def _gen_water_bridge_raw(
         cur_x2 = nxt_x
         dir_ *= -1
 
-    exit_x = _clamp_x(cur_x2 + (-dir_) * 3, 4, w) if cur_r <= 4 else cur_x2
+    exit_dir = -dir_ if (cur_x2 - dir_ * 5 >= 5 and cur_x2 - dir_ * 5 <= w - 6) else dir_
+    exit_x = _clamp_x(cur_x2 + exit_dir * 5, 4, w)
     _ledge(solid, 1, exit_x - 3, exit_x + 3)
     return Chunk(w, h, (cur_x - 4, cur_x + 4), (exit_x - 3, exit_x + 3), solid, special, tier, "water_bridge")
 
@@ -384,18 +394,23 @@ def _gen_freezer_combo_raw(
     steps = 0
     while cur_r > 4:
         nxt_r = max(2, cur_r - int(rng.integers(3, 5)))
-        nxt_x = _clamp_x(cur_x + dir_ * int(rng.integers(4, 7)), 6, w)
+        nxt_x = cur_x + dir_ * int(rng.integers(5, 8))
+        if nxt_x < 8 or nxt_x > w - 9:
+            dir_ *= -1
+            nxt_x = cur_x + dir_ * int(rng.integers(5, 8))
+        nxt_x = _clamp_x(nxt_x, 6, w)
         half = 5
         c0, c1 = max(1, nxt_x - half), min(w - 2, nxt_x + half)
         _ledge(solid, nxt_r, c0, c1)
         # Signature official-style freezer strip centered with 3+ safe solid tiles on both ends
         if steps % 2 == 0 or rng.random() < 0.65:
             _freezer_strip(special, solid, nxt_r, c0, c1, leave_margin=3, max_len=3)
-        # Occasional decorative freezer-topped shelf on opposite side (preserves official-like density)
+        # Occasional decorative freezer-topped shelf on opposite side (>=12 cols clear of spine)
         if tier >= 3 and rng.random() < 0.50 and 4 < nxt_r < h - 3:
             sx = _clamp_x(w - 1 - nxt_x, 6, w)
-            _ledge(solid, nxt_r, sx - 5, sx + 5)
-            _freezer_strip(special, solid, nxt_r, sx - 5, sx + 5, leave_margin=2, max_len=3)
+            if abs(sx - nxt_x) >= 12:
+                _ledge(solid, nxt_r, sx - 5, sx + 5)
+                _freezer_strip(special, solid, nxt_r, sx - 5, sx + 5, leave_margin=2, max_len=3)
         # Every other step place water side extensions on both ends (non-solid only)
         if steps % 2 == 0:
             for wc in range(max(1, nxt_x - half - 4), max(1, nxt_x - half)):
@@ -410,7 +425,8 @@ def _gen_freezer_combo_raw(
         if rng.random() < 0.45:
             dir_ *= -1
 
-    exit_x = _clamp_x(cur_x + dir_ * 3, 4, w) if cur_r <= 4 else cur_x
+    exit_dir = dir_ if (cur_x + dir_ * 5 >= 5 and cur_x + dir_ * 5 <= w - 6) else -dir_
+    exit_x = _clamp_x(cur_x + exit_dir * 5, 4, w)
     _ledge(solid, 1, exit_x - 3, exit_x + 3)
     return Chunk(w, h, (cur_x_start - 4, cur_x_start + 4), (exit_x - 3, exit_x + 3), solid, special, tier, "freezer_combo")
 
@@ -443,9 +459,9 @@ def _gen_spring_vault_raw(
     mid_x = _clamp_x(sp1_x + dir_ * int(rng.integers(5, 8)), 5, w)
     _ledge(solid, mid_r, mid_x - 3, mid_x + 3)
 
-    # Backup stepping stone in case player misses spring
-    b_x = _clamp_x(sp1_x - dir_ * 5, 3, w)
-    _ledge(solid, h - 5, b_x - 3, b_x + 3)
+    # Backup stepping stone at h-4 so player can always climb up without relying on spring at seam
+    b_x = _clamp_x(sp1_x - dir_ * 5, 4, w)
+    _ledge(solid, h - 4, b_x - 3, b_x + 3)
 
     # Chained second spring launching laterally clear of top platform
     sp2_x = _clamp_x(mid_x + dir_ * 1, 5, w)
@@ -459,14 +475,16 @@ def _gen_spring_vault_raw(
     cur_cx = end_x
     zig = -dir_
     while cur_r > 4:
-        nxt_r = max(1, cur_r - int(rng.integers(3, 5)))
+        nxt_r = max(2, cur_r - int(rng.integers(3, 5)))
         nxt_x = _clamp_x(cur_cx + zig * int(rng.integers(4, 7)), 4, w)
         _ledge(solid, nxt_r, nxt_x - 3, nxt_x + 3)
         cur_r = nxt_r
         cur_cx = nxt_x
         zig *= -1
-    _ledge(solid, 1, cur_cx - 4, cur_cx + 4)
-    return Chunk(w, h, (cur_x - 4, cur_x + 4), (cur_cx - 3, cur_cx + 3), solid, special, tier, "spring_vault")
+    exit_dir = zig if (cur_cx + zig * 5 >= 5 and cur_cx + zig * 5 <= w - 6) else -zig
+    exit_x = _clamp_x(cur_cx + exit_dir * 5, 4, w)
+    _ledge(solid, 1, exit_x - 3, exit_x + 3)
+    return Chunk(w, h, (cur_x - 4, cur_x + 4), (exit_x - 3, exit_x + 3), solid, special, tier, "spring_vault")
 
 
 def gen_spring_vault(
@@ -496,7 +514,7 @@ def _gen_fireplace_reset_raw(
     cur_r = h - 1
     dir_ = int(rng.choice([-1, 1]))
     while cur_r > 4:
-        nxt_r = max(1, cur_r - int(rng.integers(3, 5)))
+        nxt_r = max(2, cur_r - int(rng.integers(3, 5)))
         nxt_x = _clamp_x(cur_x + dir_ * int(rng.integers(4, 7)), 4, w)
         if rng.random() < 0.4:
             _special_row(special, nxt_r, nxt_x - 3, nxt_x + 3, TILE_CLOUD)
@@ -507,11 +525,13 @@ def _gen_fireplace_reset_raw(
         if rng.random() < 0.4:
             dir_ *= -1
 
-    # Top safe ledge with optional second fireplace on high tiers
-    _ledge(solid, 1, cur_x - 4, cur_x + 4)
+    # Top safe ledge offset horizontally by 5 so it never roofs over penultimate ledge
+    exit_dir = dir_ if (cur_x + dir_ * 5 >= 5 and cur_x + dir_ * 5 <= w - 6) else -dir_
+    exit_x = _clamp_x(cur_x + exit_dir * 5, 4, w)
+    _ledge(solid, 1, exit_x - 3, exit_x + 3)
     if tier >= 3 and rng.random() < 0.4:
-        special[0, cur_x] = TILE_FIREPLACE
-    return Chunk(w, h, (cur_x_start - 4, cur_x_start + 4), (cur_x - 3, cur_x + 3), solid, special, tier, "fireplace_reset")
+        special[0, exit_x] = TILE_FIREPLACE
+    return Chunk(w, h, (cur_x_start - 4, cur_x_start + 4), (exit_x - 3, exit_x + 3), solid, special, tier, "fireplace_reset")
 
 
 def gen_fireplace_reset(
@@ -559,8 +579,12 @@ def _gen_combo_room_raw(
     cur_r = r2
     cx = x2
     while cur_r > 4:
-        nxt_r = max(1, cur_r - int(rng.integers(3, 5)))
-        nxt_x = _clamp_x(cx + dir_ * int(rng.integers(4, 7)), 5, w)
+        nxt_r = max(2, cur_r - int(rng.integers(3, 5)))
+        nxt_x = cx + dir_ * int(rng.integers(5, 8))
+        if nxt_x < 8 or nxt_x > w - 9:
+            dir_ *= -1
+            nxt_x = cx + dir_ * int(rng.integers(5, 8))
+        nxt_x = _clamp_x(nxt_x, 5, w)
         if rng.random() < 0.45:
             _special_row(special, nxt_r, nxt_x - 4, nxt_x + 4, TILE_CLOUD)
         else:
@@ -570,13 +594,15 @@ def _gen_combo_room_raw(
                 _freezer_strip(special, solid, nxt_r, c0, c1, leave_margin=2, max_len=3)
         if rng.random() < 0.45 and 4 < nxt_r < h - 4:
             sx = _clamp_x(w - 1 - nxt_x, 6, w)
-            _ledge(solid, nxt_r, sx - 5, sx + 5)
-            _freezer_strip(special, solid, nxt_r, sx - 5, sx + 5, leave_margin=2, max_len=3)
+            if abs(sx - nxt_x) >= 12:
+                _ledge(solid, nxt_r, sx - 5, sx + 5)
+                _freezer_strip(special, solid, nxt_r, sx - 5, sx + 5, leave_margin=2, max_len=3)
         cur_r = nxt_r
         cx = nxt_x
         dir_ *= -1
 
-    exit_x = _clamp_x(cx + dir_ * 3, 4, w) if cur_r <= 4 else cx
+    exit_dir = dir_ if (cx + dir_ * 5 >= 5 and cx + dir_ * 5 <= w - 6) else -dir_
+    exit_x = _clamp_x(cx + exit_dir * 5, 4, w)
     _ledge(solid, 1, exit_x - 3, exit_x + 3)
     return Chunk(w, h, (cur_x_start - 4, cur_x_start + 4), (exit_x - 3, exit_x + 3), solid, special, tier, "combo_room")
 

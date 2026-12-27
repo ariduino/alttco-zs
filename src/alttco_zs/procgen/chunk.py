@@ -7,14 +7,59 @@ from typing import Callable, Sequence
 
 import numpy as np
 
-from ..sim.constants import TILE_FIREPLACE, TILE_SIZE
+from ..sim.constants import TILE_FIREPLACE, TILE_SIZE, TILE_SPRING
 from ..sim.level_batch import LevelSpec
 
 
 def _clear_seam_special(special: np.ndarray, r0: int, r1: int, c0: int, c1: int) -> None:
-    """Clear blocking special tiles in a transition seam while preserving pass-through fireplaces."""
+    """Clear blocking special tiles in a transition seam while preserving pass-through fireplaces and springs."""
     view = special[r0:r1, c0:c1]
-    view[view != TILE_FIREPLACE] = 0
+    view[(view != TILE_FIREPLACE) & (view != TILE_SPRING)] = 0
+
+
+def _apply_chunk_seam(
+    solid: np.ndarray,
+    special: np.ndarray,
+    seam_r: int,
+    en_c: int,
+    width: int,
+) -> None:
+    """Create an un-roofed open-side step seam between chunk i-1 (row seam_r) and chunk i (row seam_r - 1)."""
+    en_c = max(6, min(width - 7, int(en_c)))
+    # Clear row 0 of chunk i-1 across en_c-6..en_c+6 so exit platform always has open air above it
+    clr0, clr1 = max(1, en_c - 6), min(width - 2, en_c + 6)
+    solid[seam_r, clr0 : clr1 + 1] = False
+    _clear_seam_special(special, seam_r, seam_r + 1, clr0, clr1 + 1)
+
+    # Pick whichever side has less solid overhead in seam_r-4..seam_r-1 (and fits in bounds)
+    ov_r0 = max(0, seam_r - 4)
+    ov_r1 = max(0, seam_r - 1)
+    can_right = en_c + 6 < width - 1
+    can_left = en_c - 6 > 0
+    if can_right and can_left:
+        r_ov = int(solid[ov_r0:ov_r1, en_c + 2 : en_c + 7].sum())
+        l_ov = int(solid[ov_r0:ov_r1, en_c - 6 : en_c - 1].sum())
+        use_right = r_ov <= l_ov
+    else:
+        use_right = can_right
+
+    if use_right:
+        open0, open1 = max(1, en_c - 4), min(width - 2, en_c + 1)
+        pad0, pad1 = max(1, en_c + 2), min(width - 2, en_c + 6)
+        outer0, outer1 = max(pad0, pad1 - 2), pad1
+    else:
+        open0, open1 = max(1, en_c - 1), min(width - 2, en_c + 4)
+        pad0, pad1 = max(1, en_c - 6), min(width - 2, en_c - 2)
+        outer0, outer1 = pad0, min(pad1, pad0 + 2)
+
+    solid[max(0, seam_r - 2) : seam_r, open0 : open1 + 1] = False
+    _clear_seam_special(special, max(0, seam_r - 2), seam_r, open0, open1 + 1)
+    solid[seam_r - 1, pad0 : pad1 + 1] = True
+    solid[max(0, seam_r - 3) : seam_r - 1, pad0 : pad1 + 1] = False
+    _clear_seam_special(special, max(0, seam_r - 3), seam_r - 1, pad0, pad1 + 1)
+    # Clear 3 air rows above the outer 3 tiles so jumping up off the seam pad never hits a roof
+    solid[max(0, seam_r - 4) : seam_r - 1, outer0 : outer1 + 1] = False
+    _clear_seam_special(special, max(0, seam_r - 4), seam_r - 1, outer0, outer1 + 1)
 
 DEFAULT_TOWER_WIDTH = 66  # matches official ALTTCO playable width (528 px)
 
@@ -94,25 +139,10 @@ def stack_chunks_to_level(
         solid[top:cursor_bot, width - 1] = True
         special[top:cursor_bot, : ch.width_tiles] = ch.special
 
-        # Open-side step seam: wide open air above exit platform on one side, solid 5-tile landing pad on the other
+        # Un-roofed open-side step seam between chunk i-1 and chunk i
         if i > 0:
             en0, en1 = ch.entry_x_range
-            en_c = max(5, min(width - 6, (en0 + en1) // 2))
-            # Clear row 0 of chunk i-1 so its exit platform has open air above it
-            clr0, clr1 = max(1, en_c - 5), min(width - 2, en_c + 5)
-            solid[cursor_bot, clr0 : clr1 + 1] = False
-            _clear_seam_special(special, cursor_bot, cursor_bot + 1, clr0, clr1 + 1)
-            if en_c + 5 < width - 1:
-                open0, open1 = max(1, en_c - 4), min(width - 2, en_c)
-                pad0, pad1 = max(1, en_c + 1), min(width - 2, en_c + 5)
-            else:
-                open0, open1 = max(1, en_c), min(width - 2, en_c + 4)
-                pad0, pad1 = max(1, en_c - 5), min(width - 2, en_c - 1)
-            solid[max(0, cursor_bot - 2) : cursor_bot, open0 : open1 + 1] = False
-            _clear_seam_special(special, max(0, cursor_bot - 2), cursor_bot, open0, open1 + 1)
-            solid[cursor_bot - 1, pad0 : pad1 + 1] = True
-            solid[max(0, cursor_bot - 3) : cursor_bot - 1, pad0 : pad1 + 1] = False
-            _clear_seam_special(special, max(0, cursor_bot - 3), cursor_bot - 1, pad0, pad1 + 1)
+            _apply_chunk_seam(solid, special, cursor_bot, (en0 + en1) // 2, width)
 
         chunk_world_y = (top + min_cy) * float(TILE_SIZE)
         chunk_ys.append(chunk_world_y)
@@ -295,8 +325,21 @@ class InfiniteTowerStreamer:
         return min(4, self.base_tier + self.chunks_generated // 3)
 
     def _append_chunk(self) -> dict:
+        from .verifier import verify_level_playable
+
         tier = self._current_tier()
-        ch = self.chunk_factory(tier, self._last_exit_x)
+        prev_ch: Chunk | None = self._chunk_records[-1]["chunk"] if self._chunk_records else None
+        chosen: Chunk | None = None
+        for _ in range(4 if prev_ch is not None else 1):
+            cand = self.chunk_factory(tier, self._last_exit_x)
+            chosen = cand
+            if prev_ch is None:
+                break
+            pair_spec = stack_chunks_to_level([prev_ch, cand], tier=tier, infinite=False)
+            if verify_level_playable(pair_spec)[0]:
+                break
+        assert chosen is not None
+        ch = chosen
         bot_cy = self._next_bot_cy
         top_cy = bot_cy - ch.height_tiles
         rec = {
@@ -376,26 +419,15 @@ class InfiniteTowerStreamer:
             special[r0:r1, : ch.width_tiles] = ch.special
             if i > 0:
                 en0, en1 = ch.entry_x_range
-                c_mid = max(5, min(w - 6, (en0 + en1) // 2))
-                # Clear row 0 of chunk i-1 so its exit platform has open air above it
-                clr0, clr1 = max(1, c_mid - 5), min(w - 2, c_mid + 5)
-                solid[r1, clr0 : clr1 + 1] = False
-                _clear_seam_special(special, r1, r1 + 1, clr0, clr1 + 1)
-                if c_mid + 5 < w - 1:
-                    open0, open1 = max(1, c_mid - 4), min(w - 2, c_mid)
-                    pad0, pad1 = max(1, c_mid + 1), min(w - 2, c_mid + 5)
-                else:
-                    open0, open1 = max(1, c_mid), min(w - 2, c_mid + 4)
-                    pad0, pad1 = max(1, c_mid - 5), min(w - 2, c_mid - 1)
-                solid[max(0, r1 - 2) : r1, open0 : open1 + 1] = False
-                _clear_seam_special(special, max(0, r1 - 2), r1, open0, open1 + 1)
-                solid[r1 - 1, pad0 : pad1 + 1] = True
-                solid[max(0, r1 - 3) : r1 - 1, pad0 : pad1 + 1] = False
-                _clear_seam_special(special, max(0, r1 - 3), r1 - 1, pad0, pad1 + 1)
+                _apply_chunk_seam(solid, special, r1, (en0 + en1) // 2, w)
 
-        # Spawn point at bottom chunk entry
+        # Spawn point at bottom chunk entry (clear headroom so player never spawns embedded in chunk 0's floor)
         c0 = self._chunk_records[0]["chunk"]
         en_mid = max(2, min(w - 3, (c0.entry_x_range[0] + c0.entry_x_range[1]) // 2))
+        if add_floor:
+            bot_r = bot_cy - min_cy
+            solid[max(0, bot_r - 3) : bot_r, max(1, en_mid - 2) : min(w - 1, en_mid + 3)] = False
+            _clear_seam_special(special, max(0, bot_r - 3), bot_r, max(1, en_mid - 2), min(w - 1, en_mid + 3))
         spawn_x = (en_mid + 0.5) * TILE_SIZE
         spawn_y = bot_cy * TILE_SIZE - 6.0
 
