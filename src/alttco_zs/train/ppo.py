@@ -69,7 +69,7 @@ class TrainConfig:
     gae_lambda: float = 0.95
     clip_coef: float = 0.2
     vf_coef: float = 0.5
-    potential_shaping_coef: float = 0.05
+    potential_shaping_coef: float = 0.015
     use_popart: bool = True
     popart_beta: float = 0.01
     action_diversity_coef: float = 0.0
@@ -102,7 +102,7 @@ class TrainConfig:
     chunk_milestone_bonus: float = 1.0
     fall_threshold_tiles: float = 6.0
     curriculum_mode: str = "mid_tower"
-    mid_tower_tiers: tuple[int, ...] = (3, 4)
+    mid_tower_tiers: tuple[int, ...] = (1, 2, 3, 4)
     full_tower_prob: float = 0.15
     mid_tower_min_chunks: int = 2
     mid_tower_max_chunks: int = 4
@@ -132,6 +132,7 @@ class TrainConfig:
     procgen_workers: int = 0
     procgen_buffer_per_tier: int = 0
     max_duration_seconds: float = 0.0
+    checkpoint_generation: str = "v5.1"
 
 
 def _resolve_sp_buf_dtype(pref: str, amp_enabled: bool, amp_dtype: torch.dtype) -> torch.dtype:
@@ -713,7 +714,7 @@ def train_ppo(
     obs_ch_env = env.obs_channels
 
     best_y = env.y.clone()
-    prev_phi = ((env.levels.spawn_xy[:, 1] - env.y) / float(TILE_SIZE)) * float(cfg.potential_shaping_coef)
+    prev_phi = torch.clamp_min((env.levels.spawn_xy[:, 1] - env.y) / float(TILE_SIZE), 0.0) * float(cfg.potential_shaping_coef)
     slot_plr_ids: list[int | None] = [None] * B
     ep_steps = torch.zeros(B, dtype=torch.long, device=device)
     ep_raw_return = torch.zeros(B, dtype=torch.float32, device=device)
@@ -810,6 +811,7 @@ def train_ppo(
             "last_val_t2_wr": last_val_t2_wr,
             "ent_anneal_updates": ent_anneal_updates,
             "gen_rng_state": producer.rng_state() if producer is not None else gen.rng.bit_generator.state,
+            "checkpoint_generation": cfg.checkpoint_generation,
             "config": asdict(cfg),
         }
         if value_norm is not None:
@@ -889,7 +891,7 @@ def train_ppo(
                     step_pen = tier_pen[torch.clamp(ep_tiers - 1, 0, curriculum.max_tier - 1)]
                     rew = 0.25 * delta_tiles + step_pen
                     if cfg.potential_shaping_coef > 0.0:
-                        new_phi = ((env.levels.spawn_xy[:, 1] - env.y) / float(TILE_SIZE)) * float(cfg.potential_shaping_coef)
+                        new_phi = torch.clamp_min((env.levels.spawn_xy[:, 1] - env.y) / float(TILE_SIZE), 0.0) * float(cfg.potential_shaping_coef)
                         phi_next = torch.where(comp, torch.zeros_like(new_phi), cfg.gamma * new_phi)
                         rew = rew + (phi_next - prev_phi)
                         prev_phi = new_phi
@@ -1022,8 +1024,9 @@ def train_ppo(
 
                         best_y[done_ids] = env.y[done_ids]
                         if cfg.potential_shaping_coef > 0.0:
-                            prev_phi[done_ids] = (
-                                (env.levels.spawn_xy[done_ids, 1] - env.y[done_ids]) / float(TILE_SIZE)
+                            prev_phi[done_ids] = torch.clamp_min(
+                                (env.levels.spawn_xy[done_ids, 1] - env.y[done_ids]) / float(TILE_SIZE),
+                                0.0,
                             ) * float(cfg.potential_shaping_coef)
                         ep_steps[done_ids] = 0
                         ep_raw_return[done_ids] = 0.0

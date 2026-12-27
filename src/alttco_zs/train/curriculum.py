@@ -22,7 +22,7 @@ class CurriculumController:
         speed_pause_threshold: float = 0.70,
         seed: int = 0,
         mode: str = "gated",
-        mid_tower_tiers: tuple[int, ...] = (3, 4),
+        mid_tower_tiers: tuple[int, ...] = (1, 2, 3, 4),
         full_tower_prob: float = 0.15,
     ) -> None:
         self.frontier_tier = int(max(1, min(max_tier, start_tier)))
@@ -33,7 +33,7 @@ class CurriculumController:
         self.speed_ramp_step = float(speed_ramp_step)
         self.speed_pause_threshold = float(speed_pause_threshold)
         self.mode = str(mode)
-        self.mid_tower_tiers = tuple(max(1, min(max_tier, int(t))) for t in mid_tower_tiers) or (3, 4)
+        self.mid_tower_tiers = tuple(max(1, min(max_tier, int(t))) for t in mid_tower_tiers) or (1, 2, 3, 4)
         self.full_tower_prob = float(max(0.0, min(1.0, full_tower_prob)))
 
         self.consecutive_hits = 0

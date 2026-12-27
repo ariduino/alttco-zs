@@ -21,6 +21,26 @@ from .train.ppo import TrainConfig, train_ppo
 from .train.telemetry import StatusTracker
 
 
+CHECKPOINT_GENERATION = "v5.1"
+
+
+def _should_resume_checkpoint(
+    latest_path: Path,
+    expected_generation: str = CHECKPOINT_GENERATION,
+) -> tuple[bool, str]:
+    """Return (can_resume, detected_generation) based on checkpoint metadata generation."""
+    if not latest_path.exists():
+        return False, "missing"
+    try:
+        ckpt = torch.load(latest_path, map_location="cpu", weights_only=False)
+    except Exception as exc:
+        return False, f"unreadable: {exc}"
+    gen = (ckpt.get("meta") or {}).get("checkpoint_generation") if isinstance(ckpt, dict) else None
+    if gen == expected_generation:
+        return True, str(gen)
+    return False, str(gen or "legacy")
+
+
 class PreflightError(RuntimeError):
     """Raised when GH_TOKEN fails the preflight write-access check before training."""
 
@@ -178,11 +198,25 @@ def run_colab_session(
     tracker.set_state(
         "starting",
         "Starting",
-        detail=f"Launching v5 ({use_num_envs} envs, mb={use_max_mb}, {use_workers} workers)",
+        detail=f"Launching {CHECKPOINT_GENERATION} ({use_num_envs} envs, mb={use_max_mb}, {use_workers} workers)",
         force_heartbeat=True,
     )
 
     latest = checkpoints_dir / "latest.pt"
+    if fresh_start:
+        resume_path = None
+    else:
+        can_resume, ckpt_gen = _should_resume_checkpoint(latest, CHECKPOINT_GENERATION)
+        if can_resume:
+            resume_path = str(latest)
+        else:
+            resume_path = None
+            if latest.exists():
+                print(
+                    f"Checkpoint {latest.name} is generation={ckpt_gen!r} "
+                    f"(expected {CHECKPOINT_GENERATION!r}) — starting fresh automatically for {CHECKPOINT_GENERATION}.",
+                    flush=True,
+                )
     cfg = TrainConfig(
         device=device,
         num_envs=use_num_envs,
@@ -211,7 +245,8 @@ def run_colab_session(
         compile_mode=use_compile,
         stagger_initial_timeouts=True,
         episode_timeout_jitter=0.15,
-        resume_path=None if fresh_start else (str(latest) if latest.exists() else None),
+        resume_path=resume_path,
+        checkpoint_generation=CHECKPOINT_GENERATION,
         use_amp=True,
         checkpoints_dir=str(checkpoints_dir),
         metrics_path=str(metrics_path),

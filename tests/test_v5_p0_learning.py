@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from alttco_zs.colab_runner import auto_procgen_workers
+from alttco_zs.colab_runner import CHECKPOINT_GENERATION, _should_resume_checkpoint, auto_procgen_workers
 from alttco_zs.config import OFFICIAL_LEVEL_PATH, VAL_SUITE_PATH
 from alttco_zs.eval.sim_eval import eval_official_multiseed_sim, eval_val_suite
 from alttco_zs.model.network import IMPALAGRUActorCritic, save_checkpoint
@@ -249,3 +249,26 @@ def test_auto_procgen_workers_bounds():
     assert auto_procgen_workers(12) == 6
     assert auto_procgen_workers(2, min_workers=2) == 2
     assert auto_procgen_workers(32) == 8
+
+
+def test_v51_defaults_and_checkpoint_generation_resume_gate(tmp_path: Path):
+    cfg = TrainConfig()
+    assert cfg.potential_shaping_coef == 0.015
+    assert cfg.mid_tower_tiers == (1, 2, 3, 4)
+    assert cfg.checkpoint_generation == CHECKPOINT_GENERATION == "v5.1"
+    assert CurriculumController(mode="mid_tower").mid_tower_tiers == (1, 2, 3, 4)
+
+    missing = tmp_path / "missing.pt"
+    assert _should_resume_checkpoint(missing) == (False, "missing")
+
+    legacy = tmp_path / "legacy.pt"
+    torch.save({"meta": {"update": 456}}, legacy)
+    assert _should_resume_checkpoint(legacy) == (False, "legacy")
+
+    old_v5 = tmp_path / "v50.pt"
+    torch.save({"meta": {"checkpoint_generation": "v5.0"}}, old_v5)
+    assert _should_resume_checkpoint(old_v5) == (False, "v5.0")
+
+    current = tmp_path / "v51.pt"
+    torch.save({"meta": {"checkpoint_generation": "v5.1"}}, current)
+    assert _should_resume_checkpoint(current) == (True, "v5.1")
