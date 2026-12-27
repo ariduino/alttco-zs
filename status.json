@@ -1,0 +1,32 @@
+{
+  "state": "finished",
+  "label": "Idle (last run finished)",
+  "detail": "Completed at upd 3841 (45,124 phys FPS)",
+  "progress_pct": null,
+  "device": "cuda",
+  "gpu_name": "NVIDIA L4",
+  "update": 3841,
+  "started_ts": 1798405911.18,
+  "updated_ts": 1798413331.06,
+  "expected_end_ts": 1798413111.18,
+  "mem": {
+    "sys_ram_peak_gb": 3.16,
+    "sys_ram_rss_gb": 3.16,
+    "sys_ram_used_gb": 6.33,
+    "sys_ram_total_gb": 52.96,
+    "gpu_vram_alloc_gb": 0.03,
+    "gpu_vram_reserved_gb": 11.25,
+    "gpu_vram_peak_gb": 12.52,
+    "gpu_vram_total_gb": 22.03
+  },
+  "cpu": {
+    "cpu_util_pct": 42.7,
+    "cpu_load_1m": 1.29,
+    "cpu_cores": 12
+  },
+  "gpu": {
+    "gpu_util_pct": 0.0,
+    "gpu_power_w": 30.1,
+    "gpu_temp_c": 57.0
+  }
+}
